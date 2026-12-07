@@ -110,6 +110,63 @@ var Router = (function () {
     //visibility alone cannot say which view we are in.
     var zoneEditorRequested = false;
 
+    //Position of the current history entry, kept in history.state. popstate
+    //does not say which way the user went or how far; comparing positions
+    //does, and that is what lets a traversal be undone exactly. Nothing reads
+    //the rest of history.state: the view is always rebuilt from the URL.
+    //Read while this file is being evaluated: js/auth.js clears history.state
+    //in its ready handler, long before start() could ask, and a reload must
+    //resume at the position the entry had or every comparison after it is off.
+    var entryIndex = 0;
+
+    //False after landing on an entry that carries no position: one made before
+    //positions were kept, or by something other than this router. Positions
+    //are then not handed out either, until the user is back on an entry that
+    //has one - a wrong position is worse than none.
+    var indexKnown = true;
+
+    try {
+        entryIndex = indexOf(window.history.state) || 0;
+    }
+    catch (e) {
+        entryIndex = 0;
+    }
+
+    function pushEntry(url) {
+        if (!indexKnown) {
+            window.history.pushState(null, "", url);
+            return;
+        }
+
+        entryIndex++;
+        window.history.pushState({ i: entryIndex }, "", url);
+    }
+
+    function replaceEntry(url) {
+        window.history.replaceState(indexKnown ? { i: entryIndex } : null, "", url);
+    }
+
+    function indexOf(historyState) {
+        return (historyState != null) && (typeof historyState.i === "number") ? historyState.i : null;
+    }
+
+    //Which cluster node selector belongs to which route. On a cluster the same
+    //URL means a different thing on each node - a zone that can be edited on
+    //one is a read-only copy on the next - so the node is part of the address:
+    //without it a reload, a bookmark, a shared link or the back button reopens
+    //the view on whichever node the selector happens to hold.
+    var NODE_SELECTS = {
+        "dashboard": "optDashboardClusterNode",
+        "zones": "optZonesClusterNode",
+        "cache": "optCachedZonesClusterNode",
+        "dnsclient": "optDnsClientClusterNode",
+        "settings": "optSettingsClusterNode",
+        "dhcp": "optDhcpClusterNode",
+        "admin.sessions": "optAdminSessionsClusterNode",
+        "admin.cluster": "optAdminClusterNode",
+        "logs": "optLogsClusterNode"
+    };
+
     // ---------------------------------------------------------------- helpers
 
     function findMainTab(key) {
@@ -200,6 +257,87 @@ var Router = (function () {
             return { tab: t, sub: null };
 
         return { tab: t.substring(0, i), sub: t.substring(i + 1) };
+    }
+
+    // ------------------------------------------------------------ cluster node
+
+    function isCluster() {
+        return (typeof sessionData !== "undefined") && (sessionData != null) && (sessionData.info != null) && (sessionData.info.clusterInitialized === true);
+    }
+
+    function nodeSelectFor(t) {
+        var route = splitRoute(t);
+
+        if (route.tab == null)
+            return null;
+
+        var id = NODE_SELECTS[route.tab + "." + route.sub];
+
+        if (id == null)
+            id = NODE_SELECTS[route.tab];
+
+        if (id == null)
+            return null;
+
+        var select = $("#" + id);
+
+        return select.length === 0 ? null : select;
+    }
+
+    //Stamps the state with the node its view is showing. Done in one place, on
+    //the way into the address bar, because half of the hooks below build their
+    //state by hand. Always written on a cluster, default node or not: a URL
+    //with no node in it means "whatever is selected", which is exactly the
+    //ambiguity this is here to remove. Off a cluster there is nothing to say.
+    function stampNode(state) {
+        if (state == null)
+            return state;
+
+        delete state.node;
+
+        if (!isCluster())
+            return state;
+
+        var select = nodeSelectFor(state.t);
+        var node = select == null ? null : select.val();
+
+        if ((node != null) && (node !== ""))
+            state.node = node;
+
+        return state;
+    }
+
+    //Points the route's selector at the node the URL names, before the view is
+    //loaded. A node that no longer exists is ignored and the selector left
+    //where it is. Set with .val() alone: the change event would reload the tab
+    //a second time, behind the restore that is about to.
+    function applyNode(state) {
+        if (!isCluster() || (state.node == null) || (state.node === ""))
+            return;
+
+        var select = nodeSelectFor(state.t);
+
+        if (select == null)
+            return;
+
+        var exists = select.children("option").filter(function () {
+            return this.value === state.node;
+        }).length > 0;
+
+        if (!exists)
+            return;
+
+        //js/dhcp.js pins its selector while a scope is open, because Save
+        //reads it again. Restoring the scopes view replaces that form; any
+        //other DHCP view leaves it up, and must leave its node alone too.
+        if (select.prop("disabled") && (state.t !== "dhcp.scopes"))
+            return;
+
+        select.val(state.node);
+
+        //js/ux.js keeps the zone editor's own selector in step with the list's
+        if (select.attr("id") === "optZonesClusterNode")
+            $("#optEditZoneClusterNode").val(state.node);
     }
 
     // -------------------------------------------------------------- url <-> state
@@ -357,6 +495,8 @@ var Router = (function () {
         if (!started || (suppressDepth > 0) || (state == null))
             return;
 
+        stampNode(state);
+
         //parked before the early return below: the view being re-recorded is
         //still the one an SSO login from this tab should come back to
         stashReturnTo(state);
@@ -369,9 +509,9 @@ var Router = (function () {
         }
 
         if (forceReplace || (placeKey(state) === placeKey(currentState)))
-            window.history.replaceState(state, "", url);
+            replaceEntry(url);
         else
-            window.history.pushState(state, "", url);
+            pushEntry(url);
 
         currentState = state;
 
@@ -397,7 +537,7 @@ var Router = (function () {
         if (capture != null)
             capture(state);
 
-        return state;
+        return stampNode(state);
     }
 
     function recordCurrent(forceReplace) {
@@ -573,8 +713,16 @@ var Router = (function () {
             if (tab.group != null) {
                 if (route.sub != null) {
                     var sub = findSubTab(tab.group, route.sub);
-                    if (sub != null)
+                    if (sub != null) {
+                        //Settings hides sub tabs per node, and what is hidden
+                        //now is the previous node's layout. The load below
+                        //sets it again for the node about to be applied, and
+                        //falls back to General where the tab does not exist.
+                        if (tab.group === "settings")
+                            $("#settingsTabList" + sub.id).show();
+
                         activateTab(tab.group + "TabList" + sub.id);
+                    }
                 }
 
                 //a sub tab this user cannot see will not have activated, so
@@ -582,6 +730,12 @@ var Router = (function () {
                 //URL asked for
                 activeSub = activeSubTabKey(tab.group);
             }
+
+            //keyed on the sub tab that actually activated, so that a node meant
+            //for one Administration sub tab is not applied to another
+            var landed = { t: (tab.group != null) && (activeSub != null) ? route.tab + "." + activeSub : state.t, node: state.node };
+
+            applyNode(landed);
 
             var restore = RESTORE[route.tab];
             if (restore != null)
@@ -591,6 +745,10 @@ var Router = (function () {
         });
 
         if (applied) {
+            //the node the view really opened on, which is not the one the URL
+            //asked for when that node has left the cluster
+            stampNode(state);
+
             currentState = state;
             $(document).trigger("router:changed", [state]);
         }
@@ -730,7 +888,17 @@ var Router = (function () {
         logs: function (state, sub) {
             if (sub === "query") {
                 applyQueryLogsFilters(state);
-                refreshQueryLogsTab((state.app != null) || (state.qname != null) || (state.client != null) || (state.p != null));
+                //any filter at all means a query had been asked for; a
+                //dashboard drill-down often carries nothing but a response
+                //code and a start time
+                var asked = false;
+
+                for (var key in state) {
+                    if ((key !== "t") && (key !== "node") && (state[key] != null) && (state[key] !== ""))
+                        asked = true;
+                }
+
+                refreshQueryLogsTab(asked);
                 return;
             }
 
@@ -745,36 +913,46 @@ var Router = (function () {
         }
     };
 
+    //The app and class path lists are filled by a request that has not been
+    //made yet on a cold load, and upstream keeps whichever value the selects
+    //hold when it makes it. An option that is not there yet cannot be
+    //selected, so it is put there.
+    function selectOrAdd(select, value) {
+        var exists = select.children("option").filter(function () {
+            return this.value === value;
+        }).length > 0;
+
+        if (!exists)
+            select.append($("<option></option>").text(value));
+
+        select.val(value);
+    }
+
     function applyQueryLogsFilters(state) {
         if (state.app != null)
-            $("#optQueryLogsAppName").val(state.app);
+            selectOrAdd($("#optQueryLogsAppName"), state.app);
 
         if (state.cp != null)
-            $("#optQueryLogsClassPath").val(state.cp);
+            selectOrAdd($("#optQueryLogsClassPath"), state.cp);
 
         $("#txtQueryLogPageNumber").val(state.p == null ? 1 : state.p);
 
-        if (state.desc != null)
-            $("#optQueryLogsDescendingOrder").val(state.desc);
+        //a filter the URL does not mention is a filter that is off, not one
+        //to be left as the last view had it
+        $("#optQueryLogsDescendingOrder").val(state.desc == null ? "true" : state.desc);
 
         $("#txtQueryLogStart").val(state.start == null ? "" : state.start);
         $("#txtQueryLogEnd").val(state.end == null ? "" : state.end);
         $("#txtQueryLogClientIpAddress").val(state.client == null ? "" : state.client);
 
-        if (state.proto != null)
-            $("#optQueryLogsProtocol").val(state.proto);
-
-        if (state.rtype != null)
-            $("#optQueryLogsResponseType").val(state.rtype);
-
-        if (state.rcode != null)
-            $("#optQueryLogsResponseCode").val(state.rcode);
+        $("#optQueryLogsProtocol").val(state.proto == null ? "" : state.proto);
+        $("#optQueryLogsResponseType").val(state.rtype == null ? "" : state.rtype);
+        $("#optQueryLogsResponseCode").val(state.rcode == null ? "" : state.rcode);
 
         $("#txtQueryLogQName").val(state.qname == null ? "" : state.qname);
         $("#txtQueryLogQType").val(state.qtype == null ? "" : state.qtype);
 
-        if (state.qclass != null)
-            $("#optQueryLogQClass").val(state.qclass);
+        $("#optQueryLogQClass").val(state.qclass == null ? "" : state.qclass);
     }
 
     // ------------------------------------------------------------------ hooks
@@ -905,29 +1083,31 @@ var Router = (function () {
             record({ t: "logs.view", f: logFile });
         });
 
+        //The dashboard's drill-downs and the footer's About link switch tabs
+        //by toggling classes, so no shown.bs.tab fires and nothing recorded
+        //the move. The next thing to be recorded then overwrote the entry of
+        //the tab that had been left, and Back skipped it.
+        wrap("showQueryLogs", function () {
+            //the form, not CAPTURE.logs: the filters the drill-down just set
+            //are the whole point of the entry, and the table that CAPTURE.logs
+            //waits for is not up until the query has come back
+            record(queryLogsFormState(null));
+        });
+
+        wrap("showAbout", function () {
+            recordCurrent();
+        });
+
         wrap("queryLogs", function (pageNumber, liveUpdate) {
-            if (liveUpdate || !$("#logsTabListQueryLogs").hasClass("active"))
+            //the sub tab keeps its active class after the user leaves Logs, and
+            //this can be called late, from the response that lists the log apps
+            if (liveUpdate || !$("#logsTabListQueryLogs").hasClass("active") || !$("#mainPanelTabListLogs").hasClass("active"))
                 return;
 
-            //the table is only shown once the response lands, so capture the
-            //form directly instead of going through CAPTURE.logs
-            var state = { t: "logs.query" };
-
-            setIfMeaningful(state, "app", $("#optQueryLogsAppName").val());
-            setIfMeaningful(state, "cp", $("#optQueryLogsClassPath").val());
-            setIfMeaningful(state, "p", pageNumber == null ? $("#txtQueryLogPageNumber").val() : pageNumber, "1");
-            setIfMeaningful(state, "desc", $("#optQueryLogsDescendingOrder").val(), "true");
-            setIfMeaningful(state, "start", $("#txtQueryLogStart").val());
-            setIfMeaningful(state, "end", $("#txtQueryLogEnd").val());
-            setIfMeaningful(state, "client", $("#txtQueryLogClientIpAddress").val());
-            setIfMeaningful(state, "proto", $("#optQueryLogsProtocol").val());
-            setIfMeaningful(state, "rtype", $("#optQueryLogsResponseType").val());
-            setIfMeaningful(state, "rcode", $("#optQueryLogsResponseCode").val());
-            setIfMeaningful(state, "qname", $("#txtQueryLogQName").val());
-            setIfMeaningful(state, "qtype", $("#txtQueryLogQType").val());
-            setIfMeaningful(state, "qclass", $("#optQueryLogQClass").val());
-
-            record(state, true);
+            //Not forced to replace: every query logs state shares one place
+            //key, so paging and filtering still refine the entry, while
+            //arriving from another tab adds one that Back can undo.
+            record(queryLogsFormState(pageNumber));
         });
 
         wrap("showEditDhcpScope", function (scopeName) {
@@ -940,6 +1120,28 @@ var Router = (function () {
 
             record({ t: "dhcp.scopes" });
         });
+    }
+
+    //the table is only shown once the response lands, so this reads the form
+    //directly instead of going through CAPTURE.logs
+    function queryLogsFormState(pageNumber) {
+        var state = { t: "logs.query" };
+
+        setIfMeaningful(state, "app", $("#optQueryLogsAppName").val());
+        setIfMeaningful(state, "cp", $("#optQueryLogsClassPath").val());
+        setIfMeaningful(state, "p", pageNumber == null ? $("#txtQueryLogPageNumber").val() : pageNumber, "1");
+        setIfMeaningful(state, "desc", $("#optQueryLogsDescendingOrder").val(), "true");
+        setIfMeaningful(state, "start", $("#txtQueryLogStart").val());
+        setIfMeaningful(state, "end", $("#txtQueryLogEnd").val());
+        setIfMeaningful(state, "client", $("#txtQueryLogClientIpAddress").val());
+        setIfMeaningful(state, "proto", $("#optQueryLogsProtocol").val());
+        setIfMeaningful(state, "rtype", $("#optQueryLogsResponseType").val());
+        setIfMeaningful(state, "rcode", $("#optQueryLogsResponseCode").val());
+        setIfMeaningful(state, "qname", $("#txtQueryLogQName").val());
+        setIfMeaningful(state, "qtype", $("#txtQueryLogQType").val());
+        setIfMeaningful(state, "qclass", $("#optQueryLogQClass").val());
+
+        return state;
     }
 
     //the dashboard range picker and its custom date range are plain form
@@ -969,8 +1171,69 @@ var Router = (function () {
             if ((findMainTabByElementId(elementId) == null) && (findSubTabByElementId(elementId) == null))
                 return;
 
+            //The Dashboard tab's own onclick calls refreshDashboard() before
+            //bootstrap has activated the pane, and refreshDashboard() returns
+            //early for an inactive pane - so clicking back to the dashboard
+            //showed whatever it held when it was left. A custom range with a
+            //date missing is skipped: it would only raise "select a date".
+            if ((elementId === "mainPanelTabListDashboard") && (typeof refreshDashboard === "function")) {
+                var custom = $("input[name=rdStatType]:checked").val() === "custom";
+
+                if (!custom || (($("#dpCustomDayWiseStart").val() !== "") && ($("#dpCustomDayWiseEnd").val() !== "")))
+                    refreshDashboard();
+            }
+
             recordCurrent();
         });
+    }
+
+    //A node picked by hand belongs in the URL too. Zones and Logs get there on
+    //their own, through the functions their selectors call; the rest have
+    //nothing to wrap. Refines the entry rather than adding one: it is the same
+    //place, seen from another node. The zone editor's selector is left to
+    //js/ux.js, which reopens the zone and so records it.
+    function installNodeHooks() {
+        $(document).on("change", ".cluster-node-dropdown", function () {
+            if (!started || (suppressDepth > 0) || (this.id === "optEditZoneClusterNode"))
+                return;
+
+            var state = captureCurrent();
+
+            //CAPTURE.logs waits for the results table, which the query the
+            //inline onchange has just started hides: keep the filters that
+            //query recorded and let record() restamp the node
+            if ((state != null) && (state.t === "logs.query") && (currentState != null) && (currentState.t === "logs.query"))
+                state = $.extend({}, currentState);
+
+            record(state, true);
+        });
+    }
+
+    //showPageMain() rebuilds the node selectors and then loads its default
+    //tabs from them, all before start(). Seeded from localStorage, those loads
+    //asked another node than the URL names, and nothing upstream discards the
+    //answer that arrives second. Pointing the selector at the URL's node as
+    //part of that first rebuild makes both loads ask for the same one.
+    function installPendingNodeHook() {
+        var original = window.updateAllClusterNodeDropDowns;
+
+        if (typeof original !== "function")
+            return;
+
+        window.updateAllClusterNodeDropDowns = function () {
+            var result = original.apply(this, arguments);
+
+            if (!started && (pendingState != null)) {
+                try {
+                    applyNode(pendingState);
+                }
+                catch (e) {
+                    //start() applies it again
+                }
+            }
+
+            return result;
+        };
     }
 
     //the cache/allowed/blocked browsers have no callback to hook, so watch the
@@ -1005,9 +1268,67 @@ var Router = (function () {
     }
 
     function installHistoryHook() {
-        window.addEventListener("popstate", function () {
+        var undoingTraversal = false;
+        var undoingTimer = null;
+
+        window.addEventListener("popstate", function (e) {
             if (!started)
                 return;
+
+            var arrivedAt = indexOf(e.state);
+
+            //the traversal below, coming back round
+            if (undoingTraversal) {
+                undoingTraversal = false;
+                clearTimeout(undoingTimer);
+
+                if (arrivedAt != null)
+                    entryIndex = arrivedAt;
+
+                return;
+            }
+
+            //A dialog is open. Loading another view behind it is how a record
+            //form opened for one zone ended up saving into another: the form
+            //reads its zone from the editor behind it when Save is pressed.
+            //Back (or Forward) closes the dialog instead, and the traversal is
+            //reversed, so the history is exactly what it was before the key
+            //was pressed. bootstrap's own bookkeeping is asked rather than the
+            //"in" class, which is only added once the fade has started.
+            var dialogs = $(".modal").filter(function () {
+                var modal = $(this).data("bs.modal");
+                return (modal != null) && (modal.isShown === true);
+            });
+
+            if (dialogs.length > 0) {
+                dialogs.modal("hide");
+
+                if (indexKnown && (arrivedAt != null) && (arrivedAt !== entryIndex)) {
+                    undoingTraversal = true;
+                    window.history.go(entryIndex - arrivedAt);
+
+                    //a go() that leads nowhere fires nothing, and the next
+                    //real navigation must not be mistaken for its return
+                    undoingTimer = setTimeout(function () {
+                        undoingTraversal = false;
+                    }, 1000);
+                }
+                else if (currentState != null) {
+                    //an entry from before positions were kept: the best that
+                    //can be done is to put the current view back on top
+                    pushEntry(buildUrl(currentState));
+                }
+
+                return;
+            }
+
+            if (arrivedAt != null) {
+                entryIndex = arrivedAt;
+                indexKnown = true;
+            }
+            else {
+                indexKnown = false;
+            }
 
             var state = parseUrl();
 
@@ -1020,7 +1341,14 @@ var Router = (function () {
                 //the URL points at something this user cannot see any more
                 currentState = null;
                 recordCurrent(true);
+                return;
             }
+
+            //applyState() may have corrected the node
+            var url = buildUrl(state);
+
+            if (url !== (window.location.pathname + window.location.search))
+                replaceEntry(url);
         });
     }
 
@@ -1042,6 +1370,8 @@ var Router = (function () {
             installFunctionHooks();
             installDashboardHooks();
             installTabHooks();
+            installNodeHooks();
+            installPendingNodeHook();
             installTreeObservers();
             installHistoryHook();
         },
@@ -1051,17 +1381,29 @@ var Router = (function () {
         start: function () {
             started = true;
 
+            //a reload keeps history.state, and with it this entry's position
+            var resumed = indexOf(window.history.state);
+
+            if (resumed != null)
+                entryIndex = resumed;
+
+            indexKnown = true; //this entry is about to be given a position
+
             var state = pendingState;
             pendingState = null;
 
             if ((state != null) && applyState(state)) {
-                window.history.replaceState(state, "", buildUrl(state));
+                replaceEntry(buildUrl(state));
                 return;
             }
 
             //no usable URL state: record whatever showPageMain landed on
             currentState = null;
             recordCurrent(true);
+
+            //record() leaves the entry alone when the URL is already right
+            if (indexOf(window.history.state) == null)
+                replaceEntry(window.location.pathname + window.location.search);
         },
 
         //called when the session ends so a stale view is not recorded
@@ -1073,7 +1415,7 @@ var Router = (function () {
         //navigates to a state as if the user had clicked their way there
         go: function (state) {
             if (applyState(state))
-                window.history.pushState(state, "", buildUrl(state));
+                pushEntry(buildUrl(state));
         },
 
         //current state, for the "copy link to this view" button
@@ -1088,6 +1430,30 @@ var Router = (function () {
         //lets other modules (global search) record their own view
         record: function (state, forceReplace) {
             record(state, forceReplace);
+        },
+
+        //re-reads the view on screen into the current entry, for changes that
+        //no hook here can see
+        refresh: function () {
+            recordCurrent(true);
+        },
+
+        //the query logs form as it stands, whether or not its table is up yet
+        recordQueryLogsForm: function () {
+            if ($("#logsTabListQueryLogs").hasClass("active") && $("#mainPanelTabListLogs").hasClass("active"))
+                record(queryLogsFormState(null), true);
+        },
+
+        //the node the URL names for the view start() is about to open, if this
+        //is that view's selector; js/ux.js keeps selectors where they were
+        //across a rebuild, and this is the one thing that outranks that
+        pendingNode: function (selectId) {
+            if (started || (pendingState == null) || (pendingState.node == null) || (pendingState.node === ""))
+                return null;
+
+            var select = nodeSelectFor(pendingState.t);
+
+            return (select != null) && (select.attr("id") === selectId) ? pendingState.node : null;
         },
 
         isStarted: function () {

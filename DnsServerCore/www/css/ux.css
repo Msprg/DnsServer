@@ -524,3 +524,79 @@ body.amber-mode .copy-btn {
         top: 90px;
     }
 }
+
+/* ------------------------------------------------------------------ cluster nodes */
+
+/* "this copy is read-only, edit it over there", between the zone editor's top
+   bar and the zone title */
+.zone-node-banner {
+    margin: 10px 0 0 0;
+    padding: 6px 10px;
+    border: 1px solid #faebcc;
+    border-radius: 4px;
+    background-color: #fcf8e3;
+    color: #8a6d3b;
+    font-size: 13px;
+}
+
+    .zone-node-banner .btn {
+        margin-left: 6px;
+    }
+
+/* which node a dashboard drill-down landed on, above the query logs form */
+.logs-node-notice {
+    margin: 0 0 10px 0;
+    padding: 6px 10px;
+    border: 1px solid #bce8f1;
+    border-radius: 4px;
+    background-color: #d9edf7;
+    color: #31708f;
+    font-size: 13px;
+}
+
+    .logs-node-notice .btn {
+        margin-left: 4px;
+    }
+
+/* the zone that was just left, back on the zone list */
+#tableZonesBody tr.zone-row-returned > td {
+    background-color: #fcf8e3;
+    transition: background-color 0.4s;
+}
+
+body.dark-mode .zone-node-banner,
+body.amber-mode .zone-node-banner {
+    border-color: #6b5a2a;
+    background-color: #3a3220;
+    color: #e6d29a;
+}
+
+body.dark-mode .logs-node-notice,
+body.amber-mode .logs-node-notice {
+    border-color: #2f5868;
+    background-color: #1f3540;
+    color: #a9d4e6;
+}
+
+body.dark-mode #tableZonesBody tr.zone-row-returned > td,
+body.amber-mode #tableZonesBody tr.zone-row-returned > td {
+    background-color: #3a3220;
+}
+
+@media (prefers-color-scheme: dark) {
+    body:not(.light-mode):not(.amber-mode) .zone-node-banner {
+        border-color: #6b5a2a;
+        background-color: #3a3220;
+        color: #e6d29a;
+    }
+
+    body:not(.light-mode):not(.amber-mode) .logs-node-notice {
+        border-color: #2f5868;
+        background-color: #1f3540;
+        color: #a9d4e6;
+    }
+
+    body:not(.light-mode):not(.amber-mode) #tableZonesBody tr.zone-row-returned > td {
+        background-color: #3a3220;
+    }
+}

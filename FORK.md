@@ -14,6 +14,10 @@ as mechanical to re-apply as possible.
 | Zone record search: fuzzy instead of exact, matching values and comments too, filtering the table as you type | `DnsServerCore/www/js/search.js` |
 | Type anywhere to search &mdash; the zone's own filter while a zone is open, the header box otherwise | `DnsServerCore/www/js/search.js` |
 | Copy to clipboard, a row of the most used zones on both the zone list and the zone editor, unsaved settings guard, working page size selects | `DnsServerCore/www/js/ux.js` |
+| Cluster: the zone editor's node selector switches node in place, keeping the zone, search, page and scroll position; a read-only copy says so and offers the primary node in one click; node selectors no longer move when another browser tab or a rebuild touches them | `DnsServerCore/www/js/ux.js` |
+| Cluster: the node is part of the URL, so reload, bookmarks, shared links and back/forward reopen a view on the node it was on | `DnsServerCore/www/js/router.js` |
+| Dashboard drill-downs open Query Logs on the dashboard's node and time range, and Back returns to the dashboard; the Dashboard tab refreshes when clicked | `DnsServerCore/www/js/ux.js`, `DnsServerCore/www/js/router.js` |
+| Zone editor keeps its search and page across the reloads upstream does after Add Record with Overwrite and similar; the zone list scrolls back to the zone that was left; a global search result opens on exactly the record picked (`=name`); a record form cannot save into a zone other than the one it was opened for | `DnsServerCore/www/js/ux.js`, `DnsServerCore/www/js/search.js`, `DnsServerCore/www/js/router.js` |
 | Styling for all of the above, including dark and amber themes, plus sticky table headers | `DnsServerCore/www/css/ux.css` |
 
 ## Design rule
@@ -94,6 +98,8 @@ Conflicts should be rare and confined to the table above. After merging:
    tableDnssecViewDsBody   divDnssecViewDsAlert
    pageMain   divEditZone   titleEditZone
    txtEditZoneFilterName   txtEditZoneFilterType
+   optDashboardClusterNode   optLogsClusterNode   frmQueryLogs
+   tableZonesBody   divAddEditRecordAlert   modalAddEditRecord
    ```
 
    If an anchor is renamed upstream, that one feature silently stops appearing;
@@ -102,7 +108,18 @@ Conflicts should be rare and confined to the table above. After merging:
    signatures: `showEditZone`, `showEditZonePage`, `refreshZones`,
    `refreshCachedZonesList`, `refreshAllowedZonesList`, `refreshBlockedZonesList`,
    `resolveQuery`, `viewLog`, `queryLogs`, `showEditDhcpScope`,
-   `refreshDhcpScopes`, `loadDnsSettings`, `showPageLogin`.
+   `refreshDhcpScopes`, `loadDnsSettings`, `showPageLogin`,
+   `updateAllClusterNodeDropDowns`, `showQueryLogs`, `showAbout`,
+   `showAddRecordModal`, `showEditRecordModal`, `addRecord`, `updateRecord`.
+   The fork also calls `refreshDashboard` and relies on the inline `onchange`
+   of `optLogsClusterNode`.
+
+   The cluster work depends on three more upstream facts: every zone operation
+   reads its node from `optZonesClusterNode` (the editor's own selector is
+   display only upstream); `api/zones/records/get` without `listZone` answers
+   with the zone it resolved, which is the closest parent when the zone asked
+   for does not exist; and every node selector carries the class
+   `cluster-node-dropdown`.
 
    `js/search.js` also depends on two things inside upstream's
    `showEditZonePage()`: that it only evaluates the record filter when the global
@@ -145,6 +162,7 @@ exercised against the real thing.
 ```bash
 npm install --no-save jsdom@22
 node tools/test-webapp.js
+node tools/test-webapp-real.js   # the cluster node switch, through upstream's real scripts
 ```
 
 Both this and the check below run in CI before the image is built.
@@ -262,10 +280,32 @@ Not worth the merge surface. Better reported upstream than carried here.
 
 ## Known limitations
 
-- The cluster node selector is not encoded in the URL, so on a cluster a reload
-  returns to the default node. This is deliberate: reaching a particular node is
-  an addressing question, better answered with a DNS name that points at it than
-  with a URL parameter the console has to keep in sync.
+- On a cluster the URL carries the node (`&node=`), and a URL without one opens
+  on whatever the tab's selector holds. An earlier version of the fork left the
+  node out on purpose, as an addressing question; in practice that meant a
+  reload or a shared link to an editable zone reopened it as a read-only copy.
+- The read-only banner in the zone editor goes by zone type (`Secondary`,
+  `SecondaryForwarder`, `SecondaryCatalog`) on a node that is not the primary.
+  A secondary zone whose primary is outside the cluster gets the banner too,
+  worded more cautiously; its "Open on primary" finds the same read-only zone,
+  or reports that the zone is not on that node.
+- Switching node in the zone editor asks the target node for the zone first.
+  That is one extra request per switch.
+- Upstream never cancels a request and draws every answer, so the slower of
+  two overlapping loads used to win. `latestOnly()` in `js/ux.js` delivers only
+  the newest answer for `showEditZone`/`refreshZones` (one group),
+  `refreshDashboard`, `refreshDnsSettings`, `queryLogs` and
+  `showEditDhcpScope`. It works by swapping the global `HTTPRequest` for a
+  pass-through for the span of the wrapped call, which relies on upstream
+  issuing the request synchronously from inside that call and passing an
+  options object with a `success` callback. Other views still have the race.
+- Dashboard drill-downs fill the query logs dates with the window the server
+  counted (whole UTC hours, days or months). That mapping mirrors
+  `StatsManager.cs` and `WebServiceDashboardApi.cs`; if upstream changes its
+  buckets, `applyDashboardRange()` in `js/ux.js` needs to follow.
+- A cold deep link to a Cache, Allowed or Blocked domain still races the
+  default root load `showPageMain()` issues for those tabs. Guarding it means
+  more hunks in `main.js`, as was done for Zones.
 - The `Docker Publish` workflow is the build of record: there is no .NET SDK and
   no sibling `TechnitiumLibrary` checkout in this working copy, so nothing here
   compiles locally. Push, and let CI tell you.

@@ -101,6 +101,14 @@ for anchor in [
     "txtEditZoneFilterType",
     "tableEditZoneBody",             # what the zone search ends up re-rendering
     "btnRestoreSettings",            # restyled: it deletes config files, so it should not look like the safe option
+    "optDashboardClusterNode",       # the node a dashboard drill-down carries over to Query Logs
+    "optLogsClusterNode",
+    "frmQueryLogs",                  # the "which node is this" notice goes above it
+    "tableZonesBody",                # watched, to scroll the zone list back to the zone that was left
+    "divAddEditRecordAlert",         # where a record form refuses to save into the wrong zone
+    "modalAddEditRecord",
+    "txtQueryLogStart",              # filled from the dashboard's range
+    "txtQueryLogEnd",
 ]:
     check(anchor in html_ids, "#" + anchor)
 
@@ -154,6 +162,8 @@ for fn in [
     "showPageMain", "refreshAdminSessions", "refreshAdminUsers", "refreshAdminGroups",
     "refreshAdminPermissions", "refreshAdminSsoConfig", "refreshAdminLdapConfig", "refreshAdminCluster",
     "showAlert", "htmlEncode", "HTTPRequest",
+    "updateAllClusterNodeDropDowns", "showQueryLogs", "showAbout",
+    "showAddRecordModal", "showEditRecordModal", "addRecord", "updateRecord",
 ]:
     check(fn in upstream_globals, fn + "()")
 

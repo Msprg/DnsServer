@@ -24,6 +24,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //   - a row of the zones this browser opens most often
 //   - remembering how many rows per page the user likes
 //   - a warning before walking away from unsaved DNS settings
+//   - cluster node selectors that stay where the user put them, and a zone
+//     editor that can move to another node without losing the user's place
+//   - dashboard drill-downs that keep the dashboard's node and time range
 //
 // Like the router, this file wraps the existing view functions from the
 // outside rather than editing them, so that upstream changes stay mergeable.
@@ -43,6 +46,18 @@ var UX = (function () {
     //as the guard that stops a single visit being counted once per page and
     //filter change, and as the chip to mark as the one you are looking at.
     var zoneInView = null;
+
+    //Zone types that cannot be edited where they are. On a cluster every zone
+    //the primary node owns shows up as one of these on each secondary node.
+    var READ_ONLY_ZONE_TYPES = ["Secondary", "SecondaryForwarder", "SecondaryCatalog"];
+
+    var nodeSwitch = null; //the editor node switch waiting for its preflight, if any
+    var pendingScroll = null; //{ zone, y } to put back once the editor has reloaded
+    var switchRollback = null; //where to return to if the zone fails to load on the node just switched to
+    var requestedZone = null; //the zone asked for by the zone load whose answer is being drawn
+    var listRowsNode = null; //node the zone list's rows were last asked for
+    var listPosition = null; //where the zone list was when a zone was opened from it
+    var recordFormTarget = null; //{ zone, node } the Add/Edit Record form was opened for
 
     // ----------------------------------------------------------- clipboard
 
@@ -150,6 +165,15 @@ var UX = (function () {
 
         if (editorNode.length > 0)
             editorNode.after('<div id="divFrequentZonesEditor" class="frequent-zones frequent-zones-editor"></div>');
+
+        //Says so when the open zone is a read-only copy, and offers the node
+        //where it can be edited. Sits between the editor's top bar and the
+        //zone title; empty and hidden until updateZoneNodeBanner() fills it.
+        if (editorNode.length > 0)
+            editorNode.parent().after('<div id="divZoneNodeBanner" class="zone-node-banner" style="display: none;"></div>');
+
+        //which node a dashboard drill-down ended up on; see showLogsNodeNotice()
+        $('<div id="divLogsNodeNotice" class="logs-node-notice" style="display: none;"></div>').insertBefore("#frmQueryLogs");
 
         //"search inside the zones instead" hint, above the zone table
         $('<div id="divZonesSearchHint" class="zones-search-hint" style="display: none;"></div>').insertBefore("#tableZones");
@@ -402,6 +426,948 @@ var UX = (function () {
         showEditZone(zone, 1, "", "");
     }
 
+    // ------------------------------------------------------ newest answer wins
+
+    //Upstream never cancels a request and never checks which request an answer
+    //belongs to: ask for a zone on one node, then on another, and whichever
+    //answers last is what ends up on screen - under a selector, and a URL,
+    //naming the other. With the node now switchable from more places that
+    //stops being a curiosity.
+    //
+    //Returns `original` wrapped so that, within a group, only the answer to
+    //the most recent request is delivered. Works without touching upstream by
+    //swapping the global HTTPRequest for a pass-through for the span of the
+    //call: upstream issues its request synchronously from inside it. A call
+    //that issues no request (several return early) supersedes nothing.
+    //
+    //hooks, all optional, each handed whatever before() returned:
+    //  before(args...)  runs first, with the call's arguments
+    //  accept(context)  false drops an answer that is no longer wanted
+    //  success(context) runs just before upstream's success callback
+    //  error(context)   runs just after upstream's error callback
+    var requestGroups = {};
+
+    function latestOnly(original, group, hooks) {
+        var state = requestGroups[group];
+
+        if (state == null)
+            state = requestGroups[group] = { sequence: 0, pending: 0 };
+
+        if (hooks == null)
+            hooks = {};
+
+        return function () {
+            var http = window.HTTPRequest;
+
+            if (typeof http !== "function")
+                return original.apply(this, arguments);
+
+            var context = hooks.before == null ? null : hooks.before.apply(this, arguments);
+            var mine = 0;
+
+            function wanted() {
+                if (mine !== state.sequence)
+                    return false;
+
+                state.pending = 0;
+
+                return (hooks.accept == null) || (hooks.accept(context) !== false);
+            }
+
+            window.HTTPRequest = function (options) {
+                if ((options != null) && (typeof options === "object") && (typeof options.success === "function")) {
+                    if (mine === 0) {
+                        mine = ++state.sequence;
+                        state.pending = mine;
+                    }
+
+                    var success = options.success;
+                    var error = options.error;
+
+                    options.success = function () {
+                        if (!wanted())
+                            return;
+
+                        if (hooks.success != null)
+                            hooks.success(context);
+
+                        return success.apply(this, arguments);
+                    };
+
+                    options.error = function () {
+                        if (!wanted())
+                            return;
+
+                        var result = typeof error === "function" ? error.apply(this, arguments) : undefined;
+
+                        if (hooks.error != null)
+                            hooks.error(context);
+
+                        return result;
+                    };
+                }
+
+                return http.apply(this, arguments);
+            };
+
+            try {
+                return original.apply(this, arguments);
+            }
+            finally {
+                window.HTTPRequest = http;
+            }
+        };
+    }
+
+    function wrapLatestOnly(name, group, hooks) {
+        if (typeof window[name] === "function")
+            window[name] = latestOnly(window[name], group, hooks);
+    }
+
+    function initLatestOnly() {
+        wrapLatestOnly("refreshDashboard", "dashboard");
+        wrapLatestOnly("refreshDnsSettings", "settings");
+        wrapLatestOnly("queryLogs", "queryLogs");
+
+        //js/dhcp.js pins its node selector once a scope is on screen, because
+        //Save reads it again - but only once the scope has arrived. A scope
+        //that arrives after the node was changed would be pinned to, and
+        //saved to, the wrong one.
+        wrapLatestOnly("showEditDhcpScope", "dhcpScope", {
+            before: function () {
+                return { node: $("#optDhcpClusterNode").val() };
+            },
+
+            accept: function (context) {
+                return $("#optDhcpClusterNode").val() === context.node;
+            }
+        });
+
+        //Picking another node while a query is still out: upstream only asks
+        //again when a result is already on screen, so the answer on its way
+        //would be drawn under the new node's name. Ask again; the wrapper
+        //above then drops the old answer.
+        $("#optLogsClusterNode").on("change", function () {
+            if ((requestGroups.queryLogs == null) || (requestGroups.queryLogs.pending === 0))
+                return;
+
+            setTimeout(function () {
+                if ($("#logsTabListQueryLogs").hasClass("active") && $("#mainPanelTabListLogs").hasClass("active") &&
+                    (requestGroups.queryLogs.pending !== 0) && (typeof queryLogs === "function"))
+                    queryLogs();
+            }, 0);
+        });
+    }
+
+    // -------------------------------------------------------- cluster nodes
+
+    function clusterInfo() {
+        if ((typeof sessionData === "undefined") || (sessionData == null) || (sessionData.info == null))
+            return null;
+
+        if (!sessionData.info.clusterInitialized || !Array.isArray(sessionData.info.clusterNodes))
+            return null;
+
+        return sessionData.info;
+    }
+
+    function primaryNodeName() {
+        var info = clusterInfo();
+
+        if (info == null)
+            return null;
+
+        for (var i = 0; i < info.clusterNodes.length; i++) {
+            if (info.clusterNodes[i].type === "Primary")
+                return info.clusterNodes[i].name;
+        }
+
+        return null;
+    }
+
+    function hasOption(select, value) {
+        return select.children("option").filter(function () {
+            return this.value === value;
+        }).length > 0;
+    }
+
+    //"" and "." are both the root zone; names compare case insensitively
+    function normalizeZoneName(zone) {
+        if (zone == null)
+            return "";
+
+        zone = String(zone).trim().toLowerCase();
+
+        if ((zone === "") || (zone === "."))
+            return ".";
+
+        if (zone.charAt(zone.length - 1) === ".")
+            zone = zone.substring(0, zone.length - 1);
+
+        //the server works in ASCII, so a name typed or bookmarked in Unicode
+        //has to be brought to the same form before the two can be compared
+        if (/[^\x00-\x7f]/.test(zone)) {
+            try {
+                zone = new URL("http://" + zone).hostname;
+            }
+            catch (e) {
+                //compared as it is
+            }
+        }
+
+        return zone;
+    }
+
+    //Upstream rebuilds all ten node selectors together - on every Settings load
+    //and save, on every visit to Administration > Cluster, on login - and for
+    //Dashboard and Settings it re-applies whatever value is in localStorage
+    //rather than what the selector is showing. localStorage is shared by every
+    //tab of the browser, so picking a node in one tab moved the selector in
+    //another the next time anything there triggered a rebuild: the selector
+    //"changing on its own".
+    //
+    //A rebuild is about the list of nodes, not about the choice, so the choice
+    //is put back afterwards. localStorage still seeds a selector that has no
+    //value yet, which is the fresh page load it was meant for.
+    function initNodeSelectors() {
+        var original = window.updateAllClusterNodeDropDowns;
+
+        if (typeof original !== "function")
+            return;
+
+        window.updateAllClusterNodeDropDowns = function () {
+            var before = {};
+
+            $(".cluster-node-dropdown").each(function () {
+                if ((this.id !== "") && (this.value != null) && (this.value !== ""))
+                    before[this.id] = this.value;
+            });
+
+            var result = original.apply(this, arguments);
+
+            try {
+                var info = clusterInfo();
+                var zonesNodeGone = null;
+
+                if (info != null) {
+                    $(".cluster-node-dropdown").each(function () {
+                        var wanted = before[this.id];
+                        var select = $(this);
+
+                        //the node the URL names, for a view the router has yet
+                        //to open, outranks what the selector held before
+                        var routed = (typeof Router !== "undefined") && (typeof Router.pendingNode === "function") ? Router.pendingNode(this.id) : null;
+
+                        if ((routed != null) && hasOption(select, routed)) {
+                            select.val(routed);
+                            return;
+                        }
+
+                        if (wanted == null)
+                            return;
+
+                        if (hasOption(select, wanted)) {
+                            select.val(wanted);
+                            return;
+                        }
+
+                        //The node is gone. Upstream falls back to the first node
+                        //in the list, which is whichever sorts first by host
+                        //name; the server being talked to is the one choice
+                        //that is always still there.
+                        var fallback = hasOption(select, "cluster") ? "cluster" : info.dnsServerDomain;
+
+                        if (hasOption(select, fallback))
+                            select.val(fallback);
+
+                        if (this.id === "optZonesClusterNode")
+                            zonesNodeGone = wanted;
+                    });
+
+                    //the editor's selector mirrors the list's, which is the one
+                    //every zone operation reads
+                    if (nodeSwitch == null)
+                        $("#optEditZoneClusterNode").val($("#optZonesClusterNode").val());
+                }
+
+                updateZoneNodeBanner();
+
+                //Whatever Zones is showing came from a node that is no longer
+                //there, and the selector now names another. Neither the rows
+                //nor an open zone can be left up to be acted on.
+                if ((zonesNodeGone != null) && ($("#divEditZone").is(":visible") || $("#divViewZones").is(":visible")) && (typeof refreshZones === "function")) {
+                    refreshZones();
+                    showAlert("warning", "Node Removed!", "The node " + zonesNodeGone + " is no longer part of the cluster. Showing the zones on " + $("#optZonesClusterNode").val() + ".");
+                }
+            }
+            catch (e) {
+                //the rebuild itself has already happened
+            }
+
+            return result;
+        };
+    }
+
+    //The editor's node selector ships disabled: upstream only uses it to show
+    //which node the zone was opened on. Every zone operation reads the zone
+    //list's selector instead, so getting from a read-only copy to the node
+    //where the zone can be edited meant Back, change the node on the list,
+    //reopen the zone, and find the record again.
+    //
+    //Enabled here and made to do the obvious thing. The list's selector is set
+    //with .val() only - firing its change event would run refreshZones(), which
+    //flips the view to the list and races the editor.
+    function initEditorNodeSwitch() {
+        var select = $("#optEditZoneClusterNode");
+
+        if (select.length === 0)
+            return;
+
+        select.prop("disabled", false);
+
+        select.on("change", function () {
+            switchEditorNode(select.val());
+        });
+
+        $(document).on("click", ".zone-node-switch", function (e) {
+            e.preventDefault();
+            switchEditorNode($(this).attr("data-node"));
+        });
+
+        //The two selectors are kept saying the same thing whenever the list's
+        //is changed from outside a zone load, so that the one moment they do
+        //differ means something: see commitRenderedNode().
+        $("#optZonesClusterNode").on("change", function () {
+            if (nodeSwitch == null)
+                select.val($(this).val());
+        });
+
+        //The zone list can come back without having been reloaded - a zone
+        //failed to open, or the list's own reload failed - and then its rows
+        //belong to another node than the selector names. Every row action
+        //reads the selector, so the selector is put back on the rows' node:
+        //what is on screen is what gets acted on. Reloading instead would
+        //loop for as long as the node that just failed stays down.
+        var listPane = document.getElementById("divViewZones");
+
+        if ((listPane != null) && (typeof MutationObserver !== "undefined")) {
+            new MutationObserver(function () {
+                var list = $("#optZonesClusterNode");
+
+                if (!$("#divViewZones").is(":visible") || (clusterInfo() == null) || (listRowsNode == null) ||
+                    (listRowsNode === list.val()) || !hasOption(list, listRowsNode))
+                    return;
+
+                list.val(listRowsNode);
+                select.val(listRowsNode);
+
+                if ((typeof Router !== "undefined") && (typeof Router.refresh === "function"))
+                    Router.refresh();
+            }).observe(listPane, { attributes: true, attributeFilter: ["style"] });
+        }
+    }
+
+    //The node said it had the zone, and then the zone failed to load from it.
+    //Upstream has put the zone list back up by now, under a selector naming
+    //the new node; return to the copy that was working, and say why.
+    function rollBackNodeSwitch(rollback) {
+        //upstream has just said why; the reload below clears it
+        var why = $(".AlertPlaceholder .alert").first().clone().children().remove().end().text().trim();
+
+        $("#optZonesClusterNode").val(rollback.node);
+        $("#optEditZoneClusterNode").val(rollback.node);
+
+        showEditZone(rollback.zone, rollback.page, rollback.filterName, rollback.filterType);
+
+        showAlert("warning", "Not On That Node!", "Could not open '" + rollback.zone + "' on " + rollback.failed +
+            (why === "" ? "" : " (" + why + ")") + ". Back on " + rollback.node + ".");
+    }
+
+    //Upstream never cancels a request, so a zone asked for on one node can
+    //arrive after the user has moved on to another, and it is drawn all the
+    //same. What it does do is stamp the editor's selector with the node the
+    //response came from, just before drawing. Every zone operation reads the
+    //list's selector, so that one is brought into line here, before the draw:
+    //what is on screen and what Add, Edit and Delete act on are then the same
+    //node, whichever response won.
+    function commitRenderedNode() {
+        if ((nodeSwitch != null) || (clusterInfo() == null))
+            return;
+
+        var rendered = $("#optEditZoneClusterNode").val();
+        var list = $("#optZonesClusterNode");
+
+        if ((rendered != null) && (rendered !== "") && (rendered !== list.val()) && hasOption(list, rendered))
+            list.val(rendered);
+    }
+
+
+    //The user went somewhere else while a switch was still asking. Its answer
+    //is ignored from here on - finish() no longer recognises it - and the
+    //selector is given back straight away rather than when a slow node replies.
+    function cancelNodeSwitch() {
+        if (nodeSwitch == null)
+            return;
+
+        nodeSwitch = null;
+        $("#optEditZoneClusterNode").prop("disabled", false).val($("#optZonesClusterNode").val());
+    }
+
+    function switchEditorNode(node) {
+        var editor = $("#optEditZoneClusterNode");
+        var list = $("#optZonesClusterNode");
+        var previous = list.val();
+        var zone = $("#titleEditZone").attr("data-zone");
+
+        if ((clusterInfo() == null) || (nodeSwitch != null) || (node == null) || (node === "") || (node === previous) ||
+            (zone == null) || (zone === "") || !$("#divEditZone").is(":visible") || !hasOption(list, node)) {
+            if (nodeSwitch == null)
+                editor.val(previous);
+
+            return;
+        }
+
+        var request = {
+            zone: zone,
+            node: node,
+            page: Number($("#txtEditZonePageNumber").val()) || 1,
+            filterName: $("#txtEditZoneFilterName").val(),
+            filterType: $("#txtEditZoneFilterType").val(),
+            y: window.pageYOffset || 0
+        };
+
+        nodeSwitch = request;
+        editor.val(node).prop("disabled", true);
+
+        function finish() {
+            if (nodeSwitch !== request)
+                return false;
+
+            nodeSwitch = null;
+            editor.prop("disabled", false);
+            return true;
+        }
+
+        function stay(message) {
+            if (!finish())
+                return;
+
+            editor.val(list.val());
+
+            if (message != null)
+                showAlert("warning", "Not On That Node!", message);
+        }
+
+        //Asked first, rather than just reopening the zone over there: when the
+        //other node does not have the zone, upstream's error path drops back to
+        //a zone list still holding the previous node's rows, and when it has a
+        //parent of the zone the server quietly returns that instead. Without
+        //listZone only the apex records come back, and it needs no more
+        //permission than the editor itself does.
+        HTTPRequest({
+            url: "api/zones/records/get?domain=" + encodeURIComponent(zone) + "&zone=" + encodeURIComponent(zone) + "&node=" + encodeURIComponent(node),
+            token: sessionData.token,
+            success: function (responseJSON) {
+                var found = null;
+
+                if ((responseJSON != null) && (responseJSON.response != null) && (responseJSON.response.zone != null))
+                    found = responseJSON.response.zone.name;
+
+                //the user left the zone while this was in flight
+                if (!$("#divEditZone").is(":visible") || ($("#titleEditZone").attr("data-zone") !== zone)) {
+                    stay(null);
+                    return;
+                }
+
+                //A dialog was opened while this was being asked. It was filled
+                //from the node the editor is still showing - the zone file,
+                //the zone's options - and would be saved to the other one.
+                var dialogs = $(".modal").filter(function () {
+                    var modal = $(this).data("bs.modal");
+                    return (modal != null) && (modal.isShown === true);
+                });
+
+                if (dialogs.length > 0) {
+                    stay(null);
+                    return;
+                }
+
+                if ((found == null) || (normalizeZoneName(found) !== normalizeZoneName(zone))) {
+                    stay("The zone '" + zone + "' does not exist on " + node + ". Still showing it on " + list.val() + ".");
+                    return;
+                }
+
+                if (!finish())
+                    return;
+
+                list.val(node);
+                pendingScroll = { zone: zone, y: request.y };
+                switchRollback = { zone: zone, node: previous, failed: node, page: request.page, filterName: request.filterName, filterType: request.filterType };
+
+                showEditZone(zone, request.page, request.filterName, request.filterType);
+            },
+            error: function () {
+                stay(null); //HTTPRequest has already shown why
+            },
+            invalidToken: function () {
+                finish();
+                showPageLogin();
+            }
+        });
+    }
+
+    function updateZoneNodeBanner() {
+        var banner = $("#divZoneNodeBanner");
+
+        if (banner.length === 0)
+            return;
+
+        var info = clusterInfo();
+        var primary = primaryNodeName();
+        var node = $("#optZonesClusterNode").val();
+        var type = $("#titleEditZone").attr("data-zone-type");
+
+        if ((info == null) || (primary == null) || (node == null) || (node === "") || (node === primary) || (READ_ONLY_ZONE_TYPES.indexOf(type) < 0)) {
+            banner.hide().html("");
+            return;
+        }
+
+        //a member of the cluster's own catalog is certain to be owned by the
+        //primary node; any other secondary zone may simply have its primary
+        //somewhere else entirely, so the wording stays short of promising
+        var managed = (typeof editZoneInfo !== "undefined") && (editZoneInfo != null) && (info.clusterDomain != null) &&
+            (normalizeZoneName(editZoneInfo.catalog) === normalizeZoneName("cluster-catalog." + info.clusterDomain));
+
+        banner.html("<span class=\"glyphicon glyphicon-lock\" aria-hidden=\"true\"></span> " +
+            (managed
+                ? "This is a read-only copy on <b>" + htmlEncode(node) + "</b>. The zone is edited on the primary node."
+                : "This zone is read-only on <b>" + htmlEncode(node) + "</b>.") +
+            " <a href=\"#\" class=\"btn btn-default btn-xs zone-node-switch\" data-node=\"" + htmlEncode(primary) + "\">" +
+            (managed ? "Edit on " : "Open on ") + htmlEncode(primary) + " (primary)</a>").show();
+    }
+
+    // ------------------------------------------------- zone editor position
+
+    //Asked for a zone a node does not have, the server answers with the closest
+    //enclosing zone instead - the root zone, on a server that has one - and
+    //upstream shows it without a word.
+    function isParentFallback(asked, shown) {
+        if ((asked == null) || (shown == null))
+            return false;
+
+        asked = normalizeZoneName(asked);
+        shown = normalizeZoneName(shown);
+
+        if (asked === shown)
+            return false;
+
+        return (shown === ".") || asked.endsWith("." + shown);
+    }
+
+    function stashListPosition(zone) {
+        listPosition = {
+            zone: zone,
+            node: $("#optZonesClusterNode").val(),
+            y: window.pageYOffset || 0,
+            filterName: $("#txtZonesFilterName").val(),
+            filterType: $("#optZonesFilterType").val(),
+            page: String($("#txtZonesPageNumber").val())
+        };
+    }
+
+    //Coming back from a zone reloads the list behind a loader and then focuses
+    //the filter box, which leaves the page scrolled to the top and the row that
+    //was opened nowhere in sight. Put back only when the list that comes back
+    //is the one that was left: same node, same filter, same page.
+    function restoreListPosition() {
+        var position = listPosition;
+
+        if ((position == null) || !$("#divViewZones").is(":visible"))
+            return;
+
+        listPosition = null;
+
+        if ((position.node !== $("#optZonesClusterNode").val()) || (position.filterName !== $("#txtZonesFilterName").val()) ||
+            (position.filterType !== $("#optZonesFilterType").val()) || (position.page !== String($("#txtZonesPageNumber").val())))
+            return;
+
+        var row = $("#tableZonesBody input[data-zone]").filter(function () {
+            return $(this).attr("data-zone") === position.zone;
+        }).closest("tr");
+
+        try {
+            window.scrollTo(0, position.y);
+        }
+        catch (e) {
+            //cosmetic
+        }
+
+        if (row.length > 0) {
+            row.addClass("zone-row-returned");
+
+            setTimeout(function () {
+                row.removeClass("zone-row-returned");
+            }, 2500);
+        }
+    }
+
+    function initZoneEditorPosition() {
+        var original = window.showEditZone;
+
+        if (typeof original === "function") {
+            //"The zone last asked for" says nothing about the answer being
+            //drawn when two loads overlap, so the name travels with its own
+            //request. So does the way back, for a load that was the second
+            //half of a node switch and fails.
+            var tracked = latestOnly(original, "zones", {
+                before: function (zone) {
+                    var rollback = switchRollback;
+
+                    switchRollback = null;
+
+                    return { asked: zone == null ? null : zone, rollback: rollback };
+                },
+
+                success: function (context) {
+                    requestedZone = context.asked;
+                },
+
+                error: function (context) {
+                    if (context.rollback != null)
+                        rollBackNodeSwitch(context.rollback);
+                }
+            });
+
+            window.showEditZone = function (zone) {
+                var args = Array.prototype.slice.call(arguments);
+
+                try {
+                    //Upstream reloads the zone after Add Record with Overwrite,
+                    //after showing or hiding DNSSEC records, and after a handful
+                    //of zone level actions, each time without the filter and
+                    //some without the page - so the record just worked on is
+                    //gone from view. A reload of the zone already on screen
+                    //that does not say otherwise keeps both.
+                    if ((zone != null) && (args.length < 3) && $("#divEditZone").is(":visible") && (zone === $("#titleEditZone").attr("data-zone"))) {
+                        if (args[1] == null)
+                            args[1] = Number($("#txtEditZonePageNumber").val()) || 1;
+
+                        args[2] = $("#txtEditZoneFilterName").val();
+                        args[3] = $("#txtEditZoneFilterType").val();
+                    }
+
+                    //the editor's refresh icon passes the page box's text, and
+                    //upstream builds its Next link as pageNumber + 1: "3" + 1
+                    if ((typeof args[1] === "string") && /^\d+$/.test(args[1]))
+                        args[1] = Number(args[1]);
+
+                    if ((zone != null) && $("#divViewZones").is(":visible"))
+                        stashListPosition(zone);
+
+                    cancelNodeSwitch();
+                }
+                catch (e) {
+                    //open the zone regardless
+                }
+
+                return tracked.apply(this, args);
+            };
+        }
+
+        var body = document.getElementById("tableZonesBody");
+
+        //the list is rendered and its filter focused in one synchronous
+        //callback; observers run after it, so this lands after that focus
+        if ((body != null) && (typeof MutationObserver !== "undefined"))
+            new MutationObserver(restoreListPosition).observe(body, { childList: true });
+    }
+
+    //runs each time the editor's table is drawn; see the wrapper in init()
+    function zoneEditorShown(zone) {
+        var asked = requestedZone;
+        var fallback = false;
+
+        requestedZone = null;
+
+        if (isParentFallback(asked, zone)) {
+            fallback = true;
+
+            var node = $("#optZonesClusterNode").val();
+
+            showAlert("warning", "Zone Not Found!", "The zone '" + asked + "' does not exist on " + ((node == null) || (node === "") ? "this server" : node) +
+                ". Showing its parent zone '" + (zone === "." ? "<root>" : zone) + "' instead.");
+        }
+
+        if (pendingScroll != null) {
+            var scroll = pendingScroll;
+
+            pendingScroll = null;
+
+            if (scroll.zone === zone) {
+                //the editor is only made visible after the table is drawn
+                setTimeout(function () {
+                    try {
+                        window.scrollTo(0, scroll.y);
+                    }
+                    catch (e) {
+                        //cosmetic
+                    }
+                }, 0);
+            }
+        }
+
+        updateZoneNodeBanner();
+
+        return fallback;
+    }
+
+    //The Add/Edit Record form reads the zone, and for an edit the row, from the
+    //editor behind it at the moment Save is pressed. If the editor has moved on
+    //in the meantime - browser Back, or a slow zone response landing late - the
+    //form still names the zone it was opened for and the write goes to the
+    //other one. Refuse rather than guess.
+    function initRecordFormGuard() {
+        function target() {
+            return { zone: $("#titleEditZone").attr("data-zone"), node: $("#optZonesClusterNode").val() };
+        }
+
+        function remember(name) {
+            var original = window[name];
+
+            if (typeof original !== "function")
+                return;
+
+            window[name] = function () {
+                recordFormTarget = target();
+                return original.apply(this, arguments);
+            };
+        }
+
+        function guard(name) {
+            var original = window[name];
+
+            if (typeof original !== "function")
+                return;
+
+            window[name] = function () {
+                var now = target();
+
+                if ((recordFormTarget != null) && ((recordFormTarget.zone !== now.zone) || (recordFormTarget.node !== now.node))) {
+                    var changed = (recordFormTarget.zone !== now.zone)
+                        ? "the zone '" + recordFormTarget.zone + "', but the editor behind it has since changed to '" + now.zone + "'"
+                        : "the zone '" + recordFormTarget.zone + "' on " + recordFormTarget.node + ", but the editor behind it has since moved to " + now.node;
+
+                    showAlert("danger", "Not Saved!", "This form was opened for " + changed +
+                        ". Nothing was saved. Close this form and open it again from the zone and node you want to change.", $("#divAddEditRecordAlert"));
+                    return false;
+                }
+
+                return original.apply(this, arguments);
+            };
+        }
+
+        remember("showAddRecordModal");
+        remember("showEditRecordModal");
+        guard("addRecord");
+        guard("updateRecord");
+    }
+
+    // ------------------------------------------------- dashboard drill-downs
+
+    //Every caller of showQueryLogs() is on the dashboard: the stat tiles, the
+    //top clients/domains menus and the Show More dialog. Upstream opens Query
+    //Logs with whatever node that tab was last on (the tiles pass none at all)
+    //and with no time range, so the list on arrival does not correspond to the
+    //number that was clicked.
+    function initDashboardDrillDown() {
+        var original = window.showQueryLogs;
+
+        if (typeof original !== "function")
+            return;
+
+        window.showQueryLogs = function (domain, clientIp, node, rcode, responseType) {
+            var fromDashboard = false;
+            var range = null;
+            var start = null;
+            var end = null;
+
+            try {
+                fromDashboard = $("#mainPanelTabPaneDashboard").hasClass("active");
+                range = $("input[name=rdStatType]:checked").val();
+                start = $("#dpCustomDayWiseStart").val();
+                end = $("#dpCustomDayWiseEnd").val();
+
+                var dashboardNode = $("#optDashboardClusterNode").val();
+
+                if (fromDashboard && (node == null) && (dashboardNode != null) && (dashboardNode !== ""))
+                    node = dashboardNode;
+            }
+            catch (e) {
+                //fall through with what was passed in
+            }
+
+            var result = original.call(this, domain, clientIp, node, rcode, responseType);
+
+            try {
+                if (fromDashboard) {
+                    //the original has just reset the form, and only runs the
+                    //query once the list of log apps has loaded
+                    applyDashboardRange(range, start, end);
+                    showLogsNodeNotice(node === "cluster");
+
+                    //with the range in it, so a reload or Forward that gets
+                    //here before the query has run still knows what to ask
+                    if ((typeof Router !== "undefined") && (typeof Router.recordQueryLogsForm === "function"))
+                        Router.recordQueryLogsForm();
+                }
+            }
+            catch (e) {
+                //the drill-down itself has already happened
+            }
+
+            return result;
+        };
+
+        $(document).on("click", ".logs-node-link", function (e) {
+            e.preventDefault();
+
+            //the inline onchange reloads the tab for the new node, but only
+            //runs the query again when a result is already on screen - not
+            //when the first one is still on its way, which would then land
+            //under a notice naming another node
+            //see initLatestOnly()
+            $("#optLogsClusterNode").val($(this).attr("data-node")).trigger("change");
+        });
+
+        $("#optLogsClusterNode").on("change", function () {
+            if ($("#divLogsNodeNotice").is(":visible"))
+                showLogsNodeNotice(true);
+        });
+
+        //the notice describes one arrival, not the tab
+        $(document).on("shown.bs.tab", 'a[data-toggle="tab"]', function () {
+            var id = $(this).parent("li").attr("id");
+
+            if ((id != null) && (id.indexOf("mainPanelTabList") === 0))
+                showLogsNodeNotice(false);
+        });
+    }
+
+    function applyDashboardRange(range, start, end) {
+        if ((typeof moment !== "function") || (range == null))
+            return;
+
+        var FORMAT = "YYYY-MM-DDTHH:mm"; //what a datetime-local input takes
+        var from = null;
+        var to = null;
+
+        //The windows the server actually counted, which are whole UTC hours,
+        //days or months rather than "the last N" up to this minute: last week
+        //is the seven UTC days before today, and so on. Built in UTC and shown
+        //in local time, which is what the query logs form works in.
+        switch (range) {
+            case "lastHour":
+                to = moment.utc().startOf("minute");
+                from = to.clone().subtract(60, "minutes");
+                break;
+
+            case "lastDay":
+                from = moment.utc().subtract(24, "hours").startOf("hour");
+                to = from.clone().add(24, "hours");
+                break;
+
+            case "lastWeek":
+                to = moment.utc().startOf("day");
+                from = to.clone().subtract(7, "days");
+                break;
+
+            case "lastMonth":
+                to = moment.utc().startOf("day");
+                from = to.clone().subtract(31, "days");
+                break;
+
+            case "lastYear":
+                to = moment.utc().startOf("month");
+                from = to.clone().subtract(12, "months");
+                break;
+
+            case "custom":
+                if ((start == null) || (start === "") || (end == null) || (end === ""))
+                    return;
+
+                //the instants refreshDashboard() sends: a range of more than a
+                //week is read as UTC, anything shorter as local time
+                from = moment(start);
+                to = moment(end);
+
+                if ((to.diff(from, "days") + 1) > 7) {
+                    from = moment.utc(start);
+                    to = moment.utc(end);
+                }
+
+                from = from.utc();
+                to = to.utc();
+
+                //Over a week the server counts whole UTC days, the last one
+                //included. Shorter ranges are passed on as they were typed:
+                //the server rounds those to hour or minute buckets in ways
+                //not worth mirroring here, and what the user asked for is the
+                //honest thing to search.
+                var days = Math.round(to.diff(from, "days", true));
+
+                if ((days + 1) > 7) {
+                    from = from.startOf("day");
+                    to = from.clone().add(days + 1, "days");
+                }
+
+                break;
+
+            default:
+                return;
+        }
+
+        if ((from != null) && from.isValid())
+            $("#txtQueryLogStart").val(from.local().format(FORMAT));
+
+        if ((to != null) && to.isValid())
+            $("#txtQueryLogEnd").val(to.local().format(FORMAT));
+    }
+
+    //The dashboard can add every node up; the query logs cannot, they are read
+    //from one node at a time. Arriving from a cluster wide number, say which
+    //node this is and make the others one click away.
+    function showLogsNodeNotice(show) {
+        var notice = $("#divLogsNodeNotice");
+
+        if (notice.length === 0)
+            return;
+
+        var info = clusterInfo();
+        var current = $("#optLogsClusterNode").val();
+
+        if (!show || (info == null) || (current == null) || (current === "")) {
+            notice.hide().html("");
+            return;
+        }
+
+        var html = "The dashboard was showing the whole cluster, but query logs are kept per node. Showing <b>" + htmlEncode(current) + "</b>.";
+        var links = "";
+
+        for (var i = 0; i < info.clusterNodes.length; i++) {
+            var name = info.clusterNodes[i].name;
+
+            if (name === current)
+                continue;
+
+            links += " <a href=\"#\" class=\"btn btn-default btn-xs logs-node-link\" data-node=\"" + htmlEncode(name) + "\">" + htmlEncode(name) + "</a>";
+        }
+
+        if (links !== "")
+            html += " Switch to:" + links;
+
+        notice.html(html).show();
+    }
+
     // ---------------------------------------------------- remembered sizes
 
     //Page sizes are already remembered in localStorage by zone.js and logs.js,
@@ -441,6 +1407,16 @@ var UX = (function () {
             window.loadDnsSettings = function () {
                 var result = originalLoadDnsSettings.apply(this, arguments);
                 settingsDirty = false;
+
+                //Upstream points the selector at the node that answered, and
+                //then switches sub tab for the cluster or node layout, both
+                //without an event the router could hear. Deferred, because the
+                //sub tab is moved after this function returns.
+                setTimeout(function () {
+                    if ((typeof Router !== "undefined") && (typeof Router.refresh === "function") && $("#mainPanelTabListSettings").hasClass("active"))
+                        Router.refresh();
+                }, 0);
+
                 return result;
             };
         }
@@ -532,6 +1508,12 @@ var UX = (function () {
         initSettingsGuard();
         initZonesSearchHint();
         initZoneChips();
+        initLatestOnly();
+        initNodeSelectors();
+        initEditorNodeSwitch();
+        initZoneEditorPosition();
+        initRecordFormGuard();
+        initDashboardDrillDown();
 
         //showEditZonePage runs once the zone's records are in, so the zone name
         //it reads has already been normalised by the server
@@ -539,10 +1521,21 @@ var UX = (function () {
 
         if (typeof originalShowEditZonePage === "function") {
             window.showEditZonePage = function () {
+                try {
+                    commitRenderedNode(); //before the router, further in, reads the node
+                }
+                catch (e) {
+                    //never let this break the zone view
+                }
+
                 var result = originalShowEditZonePage.apply(this, arguments);
 
                 try {
-                    rememberZone($("#titleEditZone").attr("data-zone"));
+                    var zone = $("#titleEditZone").attr("data-zone");
+
+                    //a zone the user did not ask for is not one they use
+                    if (!zoneEditorShown(zone))
+                        rememberZone(zone);
                 }
                 catch (e) {
                     //never let this break the zone view
@@ -557,11 +1550,32 @@ var UX = (function () {
         var originalRefreshZones = window.refreshZones;
 
         if (typeof originalRefreshZones === "function") {
-            window.refreshZones = function () {
-                zoneInView = null;
-                renderZoneChips(); //drops the "you are here" marker
+            //shares a group with showEditZone(): the list and the editor are
+            //two views of one pane, and the newer request is the one wanted
+            var trackedRefreshZones = latestOnly(originalRefreshZones, "zones", {
+                before: function () {
+                    return { node: $("#optZonesClusterNode").val() };
+                },
 
-                return originalRefreshZones.apply(this, arguments);
+                success: function (context) {
+                    listRowsNode = context.node; //the rows about to be drawn are this node's
+                }
+            });
+
+            window.refreshZones = function (checkDisplay) {
+                //Upstream returns without loading anything when asked this way
+                //while the list is not up - the Zones tab's own onclick does,
+                //even from inside the editor - so that is not the visit ending.
+                if (!(checkDisplay && ($("#divViewZones").css("display") === "none"))) {
+                    zoneInView = null;
+                    pendingScroll = null;
+                    requestedZone = null;
+                    switchRollback = null;
+                    cancelNodeSwitch();
+                    renderZoneChips(); //drops the "you are here" marker
+                }
+
+                return trackedRefreshZones.apply(this, arguments);
             };
         }
     }

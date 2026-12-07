@@ -174,10 +174,21 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
             var query = input().val();
 
-            if ((query == null) || (query.trim() === "") || isWildcard(query))
-                return; //nothing to do, or upstream's own semantics
+            if ((query == null) || (query.trim() === ""))
+                return; //nothing to do
 
-            var wanted = terms(query);
+            //"=name" is an exact match on the zone relative name. It is what a
+            //global search result opens with: as a substring, a short label
+            //matches almost everything - "5" is in every name, TTL and address
+            //of a reverse zone - and the record that was picked is lost among
+            //the rest. Checked before the wildcard test, so "=*" finds the
+            //wildcard record rather than being handed to upstream as a pattern.
+            var exact = query.charAt(0) === "=" ? query.substring(1).trim().toLowerCase() : null;
+
+            if ((exact == null) && isWildcard(query))
+                return; //upstream's own semantics
+
+            var wanted = exact == null ? terms(query) : null;
             var filterType = typeInput().val().trim().toUpperCase();
             var zone = $("#titleEditZone").attr("data-zone");
             var filtered = [];
@@ -190,8 +201,13 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                 if ((filterType !== "") && (record.type !== filterType))
                     continue;
 
-                if (!matches(haystack(record, zone), wanted))
+                if (exact != null) {
+                    if (toZoneRelativeName(record.name, zone).toLowerCase() !== exact)
+                        continue;
+                }
+                else if (!matches(haystack(record, zone), wanted)) {
                     continue;
+                }
 
                 filtered.push(record);
             }
@@ -248,6 +264,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             //the box matches values and comments as well now, so "Name" would be a lie
             $("label[for='txtEditZoneFilterName']").text("Search");
             input().attr("placeholder", "name, type, value or comment");
+            input().attr("title", "Words match anywhere in a record. Start with = to match a record name exactly, e.g. =www");
         }
 
         return {
@@ -480,7 +497,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                 return;
             }
 
-            showEditZone(zone, 1, toZoneRelativeName(item.attr("data-name"), item.attr("data-zone")), item.attr("data-type"));
+            //exact, so the table is narrowed to the record that was picked
+            showEditZone(zone, 1, "=" + toZoneRelativeName(item.attr("data-name"), item.attr("data-zone")), item.attr("data-type"));
         }
 
         function moveSelection(delta) {

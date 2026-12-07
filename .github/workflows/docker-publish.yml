@@ -87,6 +87,7 @@ jobs:
           cd DnsServer
           npm install --no-save --silent jsdom@22
           node tools/test-webapp.js
+          node tools/test-webapp-real.js
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v6

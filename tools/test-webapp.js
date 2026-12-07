@@ -18,6 +18,10 @@ Exit code is 0 when every test passes, 1 otherwise.
 
 "use strict";
 
+// not UTC: the dashboard's ranges are UTC and the query logs form is local
+// time, and in UTC a missing conversion between the two cannot be seen
+process.env.TZ = "America/New_York";
+
 const fs = require("fs");
 const path = require("path");
 const { JSDOM, VirtualConsole } = require("jsdom");
@@ -135,12 +139,24 @@ function boot(startUrl, seed) {
             if (filterName == null) filterName = "";
             if (filterType == null) filterType = "";
 
+            // as upstream: the node is read when the zone is asked for, and
+            // stamped on the editor's selector when the answer is drawn
+            var node = $("#optZonesClusterNode").val();
+
             $("#divViewZones").hide();
             $("#divEditZone").hide();
 
-            HTTPRequest({ deliver: function () {
-                $("#titleEditZone").attr("data-zone", zone);
-                $("#titleEditZone").attr("data-zone-type", "Primary");
+            // issued the way upstream does, with a success callback; deliver()
+            // looks it up late, so a wrapper installed on it is honoured
+            var request = { node: node, error: function () { $("#divViewZones").show(); }, fail: function () { request.error(); }, deliver: function () { request.success(); } };
+
+            request.success = function () {
+                $("#optEditZoneClusterNode").val(node);
+
+                // tests may make the server answer with another zone (it
+                // returns the closest parent of one it does not have) or type
+                $("#titleEditZone").attr("data-zone", window.__answerZone || zone);
+                $("#titleEditZone").attr("data-zone-type", window.__answerType || "Primary");
                 $("#txtEditZoneFilterName").val(filterName);
                 $("#txtEditZoneFilterType").val(filterType);
                 $("#txtEditZonePageNumber").val(showPageNumber);
@@ -151,7 +167,9 @@ function boot(startUrl, seed) {
                 showEditZonePage(showPageNumber);      // editor still hidden here
 
                 $("#divEditZone").show();
-            }});
+            };
+
+            HTTPRequest(request);
         }
 
         // Mirrors upstream's filtering contract, which is what the fork's zone
@@ -222,10 +240,14 @@ function boot(startUrl, seed) {
             $("#divViewZones").hide();
             $("#divEditZone").hide();
 
-            HTTPRequest({ deliver: function () {
+            var request = { deliver: function () { request.success(); } };
+
+            request.success = function () {
                 if (pageNumber != null) $("#txtZonesPageNumber").val(pageNumber);
                 $("#divViewZones").show();
-            }});
+            };
+
+            HTTPRequest(request);
         }
     `);
 
@@ -318,6 +340,51 @@ function startRouter(window) {
     window.$("#pageMain").show();
     window.$("#pageLogin").hide();
     window.Router.start();
+}
+
+// A three node cluster, reached through ns2 (a secondary). Runs as a boot()
+// seed, i.e. before the fork's files are evaluated, so that they find the same
+// globals they would in the console. The selector code is upstream's own, cut
+// out of cluster.js, and showQueryLogs() is upstream's own from logs.js: the
+// point of these tests is how the fork behaves around the real thing.
+function upstreamFunction(file, name) {
+    const source = fs.readFileSync(path.join(WWW, "js", file), "utf8");
+    const start = source.indexOf("\nfunction " + name + "(");
+    if (start < 0) throw new Error(name + "() not found in " + file);
+    const end = source.indexOf("\n}\n", start);
+    return source.substring(start, end + 3);
+}
+
+function clusterSeed(window) {
+    window.eval(fs.readFileSync(path.join(WWW, "js", "moment.min.js"), "utf8"));
+
+    window.eval(`
+        sessionData.info.clusterInitialized = true;
+        sessionData.info.clusterDomain = "c.example";
+        sessionData.info.dnsServerDomain = "ns2.c.example";
+        sessionData.info.clusterNodes = [
+            { name: "ns0.c.example", type: "Secondary" },
+            { name: "ns1.c.example", type: "Primary" },
+            { name: "ns2.c.example", type: "Secondary" }
+        ];
+
+        window.__calls = [];
+        function resetQueryLogsForm() {}
+        function logsClusterNodeChanged() { window.__calls.push("logsClusterNodeChanged"); }
+        function showAddRecordModal() { window.__calls.push("showAddRecordModal"); }
+        function showEditRecordModal() { window.__calls.push("showEditRecordModal"); }
+        function addRecord() { window.__calls.push("addRecord"); }
+        function updateRecord() { window.__calls.push("updateRecord"); }
+    ` + upstreamFunction("cluster.js", "updateAllClusterNodeDropDowns")
+      + upstreamFunction("cluster.js", "updateClusterNodeDropDown")
+      + upstreamFunction("logs.js", "showQueryLogs"));
+}
+
+async function bootCluster(startUrl) {
+    const window = await bootReady(startUrl, clusterSeed);
+    window.updateAllClusterNodeDropDowns();   // showPageMain() does this before Router.start()
+    startRouter(window);
+    return window;
 }
 
 // -------------------------------------------------------------------- tests
@@ -567,7 +634,7 @@ console.log("\nArrows highlight a result and enter opens it");
     pressIn(w, "#txtGlobalSearch", { which: 13 });
     deliver(w);
     check("enter opens it, filtered to that one record",
-        url(w), "/?t=zones&zone=other.example&fn=api&ft=A");
+        url(w), "/?t=zones&zone=other.example&fn=%3Dapi&ft=A");
 
     pressIn(w, "#txtGlobalSearch", { which: 38 });
     check("the results are dismissed once one is taken",
@@ -689,6 +756,395 @@ console.log("\nUpstream rough edges the fork papers over");
         w.$("#btnRestoreSettings").hasClass("btn-danger"), true);
     check("and no longer as the safe one",
         w.$("#btnRestoreSettings").hasClass("btn-primary"), false);
+}
+
+console.log("\nCluster node selectors stay where the user put them");
+{
+    const w = await bootCluster();
+
+    check("zones starts on the node the console was reached through",
+        w.$("#optZonesClusterNode").val(), "ns2.c.example");
+
+    w.$("#optDashboardClusterNode").val("ns2.c.example");
+    w.$("#optSettingsClusterNode").val("ns2.c.example");
+    w.localStorage.setItem("dashboardClusterNode", "ns1.c.example");   // another browser tab chose this
+    w.localStorage.setItem("settingsClusterNode", "cluster");
+    w.updateAllClusterNodeDropDowns();   // any Settings load or Cluster refresh
+    check("another tab's dashboard node does not move this tab's selector",
+        w.$("#optDashboardClusterNode").val(), "ns2.c.example");
+    check("nor its settings node",
+        w.$("#optSettingsClusterNode").val(), "ns2.c.example");
+
+    w.$("#optZonesClusterNode").val("ns0.c.example");
+    w.sessionData.info.clusterNodes.shift();   // ns0 leaves the cluster
+    w.updateAllClusterNodeDropDowns();
+    check("a selector whose node is gone falls back to this server, not the first in the list",
+        w.$("#optZonesClusterNode").val(), "ns2.c.example");
+}
+
+console.log("\nSwitching node inside the zone editor");
+{
+    const w = await bootCluster();
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+
+    w.__answerType = "Secondary";
+    w.showEditZone("zone.com", 1, "www", "");
+    deliver(w);
+
+    check("the editor's node selector is usable", w.$("#optEditZoneClusterNode").prop("disabled"), false);
+    check("the URL names the node", url(w), "/?t=zones&zone=zone.com&fn=www&node=ns2.c.example");
+    check("a read-only copy says so", w.$("#divZoneNodeBanner").is(":visible"), true);
+    check("and offers the primary node", w.$("#divZoneNodeBanner .zone-node-switch").attr("data-node"), "ns1.c.example");
+
+    // the other node does not have the zone: the server answers with a parent
+    w.$("#optEditZoneClusterNode").val("ns0.c.example").trigger("change");
+    check("the zone is looked for on the other node first",
+        /records\/get\?domain=zone\.com&zone=zone\.com&node=ns0\.c\.example$/.test(w.__pending[0].url), true);
+    check("nothing has moved while that is in flight", w.$("#optZonesClusterNode").val(), "ns2.c.example");
+    respond(w, { response: { zone: { name: "com" } } });
+    check("a node without the zone leaves the editor where it was", w.$("#optEditZoneClusterNode").val(), "ns2.c.example");
+    check("and every zone operation still targets the old node", w.$("#optZonesClusterNode").val(), "ns2.c.example");
+    check("without reloading anything", w.__pending.length, 0);
+
+    // one click from the banner
+    const entries = w.history.length;
+    w.__answerType = "Primary";
+    w.$("#divZoneNodeBanner .zone-node-switch")[0].click();
+    respond(w, { response: { zone: { name: "zone.com" } } });
+    check("zone operations now target the primary", w.$("#optZonesClusterNode").val(), "ns1.c.example");
+    check("the zone is asked for on the primary", w.__pending[0].node, "ns1.c.example");
+    deliver(w);
+    check("the editor shows the primary", w.$("#optEditZoneClusterNode").val(), "ns1.c.example");
+    check("same zone, same search, new node", url(w), "/?t=zones&zone=zone.com&fn=www&node=ns1.c.example");
+    check("the search still applies", shownRecords(w).join(","), "www.zone.com,old.zone.com");
+    check("the banner is gone on the editable copy", w.$("#divZoneNodeBanner").is(":visible"), false);
+    check("a node switch is not a new history entry", w.history.length, entries);
+}
+
+console.log("\nA node switch that cannot finish, and answers that arrive late");
+{
+    const w = await bootCluster();
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+    w.showEditZone("zone.com", 1, "www", "");
+    deliver(w);
+
+    // the node says it has the zone, and then fails to deliver it
+    w.$("#optEditZoneClusterNode").val("ns1.c.example").trigger("change");
+    respond(w, { response: { zone: { name: "zone.com" } } });
+    w.__pending.shift().fail();
+    await tick(10);
+    check("the selector goes back to the node that worked", w.$("#optZonesClusterNode").val(), "ns2.c.example");
+    check("and the zone is reopened there", w.__pending.length === 1 && w.__pending[0].node, "ns2.c.example");
+    deliver(w);
+    check("with the search it had", url(w), "/?t=zones&zone=zone.com&fn=www&node=ns2.c.example");
+
+    // asked for on ns1, then on ns0; the ns1 answer arrives last
+    w.$("#optZonesClusterNode").val("ns1.c.example").trigger("change");
+    deliver(w);
+    w.showEditZone("zone.com", 1, "", "");
+    const late = w.__pending.shift();
+    w.$("#optZonesClusterNode").val("ns0.c.example").trigger("change");
+    w.__pending.length = 0;
+    w.showEditZone("zone.com", 1, "", "");
+    deliver(w);
+    late.deliver();
+    check("zone operations target the node whose records are on screen",
+        w.$("#optZonesClusterNode").val(), w.$("#optEditZoneClusterNode").val());
+    check("which is the one asked for last: the late answer is dropped", w.$("#optZonesClusterNode").val(), "ns0.c.example");
+    check("and the URL agrees", url(w), "/?t=zones&zone=zone.com&node=ns0.c.example");
+
+    // the list's own reload fails: upstream puts the old rows back up
+    w.refreshZones();
+    deliver(w);
+    await tick(5);
+    w.$("#optZonesClusterNode").val("ns1.c.example").trigger("change");
+    w.refreshZones();             // the selector's inline onchange, which jsdom does not run
+    w.__pending.length = 0;       // never answered
+    w.$("#divViewZones").show();  // what upstream's error callback does
+    await tick(5);
+    check("a list that failed to reload keeps the selector on the node its rows are from",
+        w.$("#optZonesClusterNode").val(), "ns0.c.example");
+}
+
+console.log("\nForward with a dialog open leaves the history as it was");
+{
+    const w = await bootReady();
+    startRouter(w);
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+    for (const zone of ["one.example", "two.example", "three.example"]) {
+        w.showEditZone(zone, 1, "", "");
+        deliver(w);
+    }
+    w.history.go(-2);
+    await tick(50);
+    deliver(w);
+    check("back at the first zone", url(w), "/?t=zones&zone=one.example");
+
+    w.$("#modalAddEditRecord").modal("show");
+    w.history.forward();
+    await tick(80);
+    check("the dialog is closed", w.$("#modalAddEditRecord").data("bs.modal").isShown, false);
+    check("the view has not moved", url(w), "/?t=zones&zone=one.example");
+    check("nothing was loaded behind it", w.__pending.length, 0);
+
+    w.history.go(2);
+    await tick(50);
+    deliver(w);
+    check("and the entries ahead are still there", url(w), "/?t=zones&zone=three.example");
+}
+
+console.log("\nThe node in the URL is the node the view opens on");
+{
+    const w = await bootCluster("/?t=zones&zone=zone.com&node=ns1.c.example");
+    check("the selector is set before the zone is loaded", w.$("#optZonesClusterNode").val(), "ns1.c.example");
+    deliver(w);
+    check("and the URL keeps it", url(w), "/?t=zones&zone=zone.com&node=ns1.c.example");
+
+    const gone = await bootCluster("/?t=zones&zone=zone.com&node=ns9.c.example");
+    deliver(gone);
+    check("a node that no longer exists falls back to the selector, and the URL says which",
+        url(gone), "/?t=zones&zone=zone.com&node=ns2.c.example");
+
+    const single = await bootReady();
+    startRouter(single);
+    single.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(single);
+    check("off a cluster the URL carries no node", url(single), "/?t=zones");
+}
+
+console.log("\nA reload of the zone on screen keeps the search and the page");
+{
+    const w = await bootReady();
+    startRouter(w);
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+    w.showEditZone("zone.com", 1, "www", "A");
+    deliver(w);
+
+    w.showEditZone("zone.com");   // what upstream calls after Add Record with Overwrite
+    deliver(w);
+    check("the search survives", w.$("#txtEditZoneFilterName").val(), "www");
+    check("and the type", w.$("#txtEditZoneFilterType").val(), "A");
+
+    w.showEditZone("zone.com", 1, "", "");   // an explicit request for no filter is honoured
+    deliver(w);
+    check("unless the caller says otherwise", w.$("#txtEditZoneFilterName").val(), "");
+
+    w.showEditZone("zone.com", 1, "=my", "");
+    deliver(w);
+    check("=name matches one record name exactly", shownRecords(w).join(","), "my.zone.com");
+    w.showEditZone("zone.com", 1, "m", "");
+    deliver(w);
+    check("where the bare text matches anything containing it", shownRecords(w).length > 1, true);
+}
+
+console.log("\nA zone the server does not have");
+{
+    const w = await bootReady();
+    startRouter(w);
+    w.UX.forgetAllZones();
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+
+    let alerts = [];
+    w.showAlert = function (type, title) { alerts.push(title); };
+
+    w.__answerZone = "com";   // the closest parent it does have
+    w.showEditZone("zone.com", 1, "", "");
+    deliver(w);
+    check("the substitution is announced", alerts.join(","), "Zone Not Found!");
+    check("and the parent is not counted as a zone the user opens", w.UX.zoneUsage().indexOf("com"), -1);
+}
+
+console.log("\nBack with a dialog open closes the dialog");
+{
+    const w = await bootCluster();
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+    w.showEditZone("one.example", 1, "", "");
+    deliver(w);
+    w.showEditZone("two.example", 1, "", "");
+    deliver(w);
+
+    w.showAddRecordModal();
+    w.$("#modalAddEditRecord").modal("show");
+    w.history.back();
+    await tick(50);
+    check("no other zone is loaded behind it", w.__pending.length, 0);
+    check("the address bar still matches the screen", url(w), "/?t=zones&zone=two.example&node=ns2.c.example");
+    check("the dialog is closed", w.$("#modalAddEditRecord").data("bs.modal").isShown, false);
+
+    // and should the editor change behind an open form anyway
+    w.__calls.length = 0;
+    w.showAddRecordModal();
+    w.$("#titleEditZone").attr("data-zone", "one.example");
+    w.addRecord();
+    check("a form opened for one zone does not save into another", w.__calls.join(","), "showAddRecordModal");
+    w.$("#titleEditZone").attr("data-zone", "two.example");
+    w.addRecord();
+    check("and saves normally into its own", w.__calls.join(","), "showAddRecordModal,addRecord");
+
+    w.__calls.length = 0;
+    w.showAddRecordModal();
+    w.$("#optZonesClusterNode").val("ns1.c.example");
+    w.addRecord();
+    check("nor into the same zone on another node", w.__calls.join(","), "showAddRecordModal");
+    w.$("#optZonesClusterNode").val("ns2.c.example");
+
+    w.__calls.length = 0;
+    w.showEditRecordModal();
+    w.$("#titleEditZone").attr("data-zone", "one.example");
+    w.updateRecord();
+    check("an edit is held to the same rule", w.__calls.join(","), "showEditRecordModal");
+    w.$("#titleEditZone").attr("data-zone", "two.example");
+    w.updateRecord();
+    check("and goes through where it belongs", w.__calls.join(","), "showEditRecordModal,updateRecord");
+}
+
+console.log("\nThe first load asks the node the URL names");
+{
+    const w = await bootReady("/?t=dashboard&node=ns1.c.example", clusterSeed);
+    w.localStorage.setItem("dashboardClusterNode", "cluster");   // another tab's choice
+    w.updateAllClusterNodeDropDowns();   // showPageMain(), which then loads the dashboard, before Router.start()
+    check("already at the rebuild showPageMain loads from", w.$("#optDashboardClusterNode").val(), "ns1.c.example");
+}
+
+console.log("\nOverlapping zone loads");
+{
+    const w = await bootReady();
+    startRouter(w);
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+
+    let alerts = [];
+    w.showAlert = function (type, title) { alerts.push(title); };
+
+    w.showEditZone("zone.com", 1, "", "");
+    w.showEditZone("sub.zone.com", 1, "", "");
+    deliver(w);   // zone.com is drawn first, then sub.zone.com
+    check("a parent zone that was itself asked for is not reported as a substitute", alerts.length, 0);
+}
+
+console.log("\nThe read-only banner and the zone list");
+{
+    const w = await bootCluster();
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+
+    w.$("#tableZonesBody").html('<tr><td><input type="checkbox" data-zone="zone.com" /></td></tr>');
+    await tick(5);
+
+    w.__answerType = "Secondary";
+    w.editZoneInfo = { catalog: "cluster-catalog.c.example" };
+    w.showEditZone("zone.com", 1, "", "");
+    deliver(w);
+    check("a cluster managed zone is offered for editing on the primary",
+        w.$("#divZoneNodeBanner .zone-node-switch").text(), "Edit on ns1.c.example (primary)");
+
+    w.editZoneInfo = { catalog: null };
+    w.showEditZonePage(1);
+    check("any other secondary zone only for opening there",
+        w.$("#divZoneNodeBanner .zone-node-switch").text(), "Open on ns1.c.example (primary)");
+
+    w.__answerType = "Stub";
+    w.showEditZone("zone.com", 1, "", "");
+    deliver(w);
+    check("a stub zone is the same on every node, so no banner", w.$("#divZoneNodeBanner").is(":visible"), false);
+
+    w.refreshZones();
+    deliver(w);
+    w.$("#tableZonesBody").html('<tr><td><input type="checkbox" data-zone="other.com" /></td></tr><tr><td><input type="checkbox" data-zone="zone.com" /></td></tr>');
+    await tick(5);
+    check("back on the list, the zone that was left is marked",
+        w.$("#tableZonesBody tr.zone-row-returned input").attr("data-zone"), "zone.com");
+}
+
+console.log("\nBack to a view whose node has left the cluster");
+{
+    const w = await bootCluster();
+    w.$("#optDashboardClusterNode").val("ns0.c.example").trigger("change");
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+
+    w.sessionData.info.clusterNodes.shift();
+    w.updateAllClusterNodeDropDowns();
+    w.history.back();
+    await tick(50);
+    deliver(w);
+    check("the URL is corrected to the node the view opened on", url(w), "/?t=dashboard&node=cluster");
+}
+
+console.log("\nDashboard drill-downs keep the dashboard's node and range");
+{
+    const w = await bootCluster();
+    check("on the dashboard", url(w), "/?t=dashboard&node=cluster");
+
+    w.$("#optDashboardClusterNode").val("ns1.c.example").trigger("change");
+    check("the dashboard's node is in the URL", url(w), "/?t=dashboard&node=ns1.c.example");
+
+    const entries = w.history.length;
+    w.showQueryLogs(null, null, null, "NxDomain", null);   // what a stat tile calls
+    check("logs open on the dashboard's node", w.$("#optLogsClusterNode").val(), "ns1.c.example");
+    check("from the start of the dashboard's range", w.$("#txtQueryLogStart").val() !== "", true);
+    check("as a new history entry", w.history.length, entries + 1);
+    check("for the logs, filter and range included",
+        /^\/\?t=logs\.query&start=[^&]+&end=[^&]+&rcode=NxDomain&node=ns1\.c\.example$/.test(url(w)), true);
+    check("with no notice for a single node", w.$("#divLogsNodeNotice").is(":visible"), false);
+
+    w.history.back();
+    await tick(50);
+    check("back returns to the dashboard", url(w), "/?t=dashboard&node=ns1.c.example");
+
+    w.$("#optDashboardClusterNode").val("cluster");
+    w.showQueryLogs("example.com", null, "cluster", null, null);   // a top domains row, dashboard on Cluster
+    check("cluster wide numbers say which node the logs are from", w.$("#divLogsNodeNotice").is(":visible"), true);
+    check("and offer the others", w.$("#divLogsNodeNotice .logs-node-link").length, 2);
+
+    const other = w.$("#divLogsNodeNotice .logs-node-link").first();
+    const target = other.attr("data-node");
+    other[0].click();
+    check("one click moves the logs to another node", w.$("#optLogsClusterNode").val(), target);
+    check("keeping the filter the drill-down set",
+        url(w).indexOf("qname=example.com") > 0 && url(w).indexOf("node=" + target) > 0, true);
+
+    // exact windows: the server counts whole UTC days, the form is local time
+    const FORMAT = "YYYY-MM-DDTHH:mm";
+
+    w.$("#mainPanelTabListDashboard").addClass("active");
+    w.$("#mainPanelTabPaneDashboard").addClass("active");
+    w.$("input[name=rdStatType][value=lastWeek]").prop("checked", true);
+    w.showQueryLogs(null, null, null, "NxDomain", null);
+    check("last week ends where today (UTC) begins",
+        w.$("#txtQueryLogEnd").val(), w.moment.utc().startOf("day").local().format(FORMAT));
+    check("and starts seven days before that",
+        w.$("#txtQueryLogStart").val(), w.moment.utc().startOf("day").subtract(7, "days").local().format(FORMAT));
+
+    w.$("#mainPanelTabListDashboard").addClass("active");
+    w.$("#mainPanelTabPaneDashboard").addClass("active");
+    w.$("input[name=rdStatType][value=custom]").prop("checked", true);
+    w.$("#dpCustomDayWiseStart").val("2026-11-01T00:00");
+    w.$("#dpCustomDayWiseEnd").val("2026-11-30T00:00");
+    w.showQueryLogs(null, null, null, "NxDomain", null);
+    check("a custom range of days is read as UTC, as the dashboard does",
+        w.$("#txtQueryLogStart").val(), w.moment.utc("2026-11-01T00:00").local().format(FORMAT));
+    check("and includes its last day",
+        w.$("#txtQueryLogEnd").val(), w.moment.utc("2026-12-01T00:00").local().format(FORMAT));
+}
+
+console.log("\nClicking the Dashboard tab refreshes it");
+{
+    const w = await bootCluster();
+    let refreshed = 0;
+    w.refreshDashboard = function () { refreshed++; };
+
+    w.$("#mainPanelTabListZones").children("a").first()[0].click();
+    deliver(w);
+    w.$("#mainPanelTabListDashboard").children("a").first()[0].click();
+    await tick(50);
+    check("once the pane is active", refreshed > 0, true);
 }
 
 console.log("\nBack and forward");

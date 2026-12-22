@@ -1657,6 +1657,30 @@ console.log("\nThe zone row belongs to the signed in user");
         "admin.example,legacy.example");
 }
 
+console.log("\nThe zone row follows a user who is renamed while signed in");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    w.showEditZone("alice.example", 1, "", "");
+    deliver(w);
+    w.refreshZones(false, 1);
+    deliver(w);
+    check("admin's row", w.UX.zoneUsage().join(","), "alice.example");
+
+    // as upstream's saveUserDetails() does when an admin renames themselves
+    w.sessionData.username = "admin2";
+    check("the row is still there under the new name", w.UX.zoneUsage().join(","), "alice.example");
+    check("kept under the new name", w.localStorage.getItem("zoneUsage:admin2") != null, true);
+    check("and gone from the old one", w.localStorage.getItem("zoneUsage:admin"), null);
+
+    // someone later given the old name signs in on this browser
+    w.showPageLogin();
+    w.sessionData = { token: "t2", username: "admin", info: w.sessionData.info };
+    check("the old name's next holder starts empty", w.UX.zoneUsage().length, 0);
+    check("and admin2's row is untouched", w.localStorage.getItem("zoneUsage:admin2") != null, true);
+}
+
 console.log("\nPasswords in record data are never shown");
 {
     const w = await bootReady();

@@ -258,7 +258,36 @@ var UX = (function () {
         if ((typeof sessionData === "undefined") || (sessionData == null) || (typeof sessionData.username !== "string") || (sessionData.username === ""))
             return null;
 
+        followUsernameChange(sessionData.token, sessionData.username);
         return ZONE_USAGE_KEY + ":" + sessionData.username;
+    }
+
+    //Upstream changes sessionData.username in place when the signed in user
+    //is renamed (an admin renaming themselves, or the profile re-read after a
+    //rename elsewhere). Same session, new name: the row moves with the user,
+    //so it is not left behind for whoever gets the old name next.
+    var zoneUsageOwner = null; //{ token, username } the row was last read for
+
+    function followUsernameChange(token, username) {
+        var owner = zoneUsageOwner;
+        zoneUsageOwner = { token: token, username: username };
+
+        if ((owner == null) || (token == null) || (owner.token !== token) || (owner.username === username))
+            return;
+
+        try {
+            var oldKey = ZONE_USAGE_KEY + ":" + owner.username;
+            var stored = localStorage.getItem(oldKey);
+
+            if (stored != null) {
+                //anything kept under the new name belonged to an earlier holder of it
+                localStorage.setItem(ZONE_USAGE_KEY + ":" + username, stored);
+                localStorage.removeItem(oldKey);
+            }
+        }
+        catch (e) {
+            //storage disabled; the feature is optional
+        }
     }
 
     function parseZoneUsage(key) {
@@ -477,6 +506,7 @@ var UX = (function () {
             window.showPageLogin = function () {
                 try {
                     zoneInView = null;
+                    zoneUsageOwner = null;
                     $(".frequent-zones").empty();
                 }
                 catch (e) {

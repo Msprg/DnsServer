@@ -1797,6 +1797,35 @@ console.log("\nHighlighting works on the text, not on its html");
     check("and still readable", w.$(".global-search-meta").text().indexOf("<b>10.0.0.1</b>") === 0, true);
 }
 
+// ------------------------------------------------- global search: truncation
+
+console.log("\nThe record count's \"+\" follows the record list, not the zone list");
+{
+    const record = { zone: "example.com", zoneType: "Primary", record: { name: "api.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } };
+    const zone = { name: "api.example", type: "Primary", disabled: false };
+
+    const recordsHeader = async (response) => {
+        const w = await bootReady();
+        startRouter(w);
+        typeToSearch(w, "api");
+        await tick(400);
+        respond(w, { response: response });
+        return w.$(".global-search-group").last().text();
+    };
+
+    // the regression: a full zones list put a "+" on a complete record list
+    check("a full zones list leaves the record count alone",
+        await recordsHeader({ truncated: true, zonesTruncated: true, recordsTruncated: false, zones: [zone], results: [record] }),
+        "Records (1)");
+    check("more records than shown gets the \"+\"",
+        await recordsHeader({ truncated: true, zonesTruncated: false, recordsTruncated: true, zones: [], results: [record] }),
+        "Records (1+)");
+    // a cluster node on an older build answers without the per-list flags
+    check("a server without recordsTruncated falls back to truncated",
+        await recordsHeader({ truncated: true, zones: [], results: [record] }),
+        "Records (1+)");
+}
+
 // ------------------------------------------------------------------- result
 
 }

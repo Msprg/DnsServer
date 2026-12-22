@@ -1161,6 +1161,166 @@ console.log("\nBack and forward");
     // jsdom applies history changes asynchronously
 }
 
+// ------------------------------------------------- router and ux view guards
+
+// Seeds for the section below. The shared stubs ignore checkDisplay, and the
+// :visible shim only sees inline styles, so an inactive Bootstrap tab pane
+// (hidden by a stylesheet rule) would still count as on screen. These put
+// back upstream's early returns and the pane rule, for these tests only.
+function guardSeed(window) {
+    window.eval(`
+        jQuery.expr.pseudos.visible = function (elem) {
+            for (var e = elem; e && e.style; e = e.parentElement) {
+                if (e.style.display === "none") return false;
+                if (e.classList && e.classList.contains("tab-pane") && !e.classList.contains("active")) return false;
+            }
+            return true;
+        };
+
+        // as upstream dhcp.js: the Scopes tab's onclick asks with
+        // checkDisplay, which is a no-op while a scope is open
+        function refreshDhcpScopes(checkDisplay) {
+            if (checkDisplay && ($("#divDhcpEditScope").css("display") != "none"))
+                return;
+
+            $("#divDhcpViewScopes").hide();
+            $("#divDhcpEditScope").hide();
+
+            var request = { deliver: function () { request.success(); } };
+            request.success = function () { $("#divDhcpViewScopes").show(); };
+            HTTPRequest(request);
+        }
+
+        function showEditDhcpScope(scopeName) {
+            $("#divDhcpViewScopes").hide();
+            $("#txtDhcpScopeName").attr("data-name", scopeName);
+            $("#divDhcpEditScope").show();
+        }
+    ` + upstreamFunction("zone.js", "refreshZones"));
+}
+
+function guardClusterSeed(window) {
+    clusterSeed(window);
+    guardSeed(window);
+}
+
+function showTab(window, id) {
+    window.$("#" + id).children("a").first().tab("show");
+}
+
+console.log("\nA node removed while Zones is not on screen");
+{
+    const w = await bootReady(undefined, guardClusterSeed);
+    w.updateAllClusterNodeDropDowns();
+    startRouter(w);
+    w.refreshAdminTab = function () {};
+
+    showTab(w, "mainPanelTabListZones");
+    w.$("#optZonesClusterNode").val("ns0.c.example");
+    w.__pending.length = 0;
+    w.showEditZone("zone.com", 1, "", "");
+    deliver(w);
+    check("the zone is open on ns0", url(w), "/?t=zones&zone=zone.com&node=ns0.c.example");
+
+    showTab(w, "mainPanelTabListAdmin");
+    w.sessionData.info.clusterNodes.shift();   // ns0 is removed on the Cluster page
+    w.updateAllClusterNodeDropDowns();
+    check("zone operations now read the fallback node", w.$("#optZonesClusterNode").val(), "ns2.c.example");
+    check("the editor of ns0's copy is taken down", w.$("#divEditZone").css("display"), "none");
+    check("and the zone list is reloaded from the fallback node",
+        w.__pending.length === 1 && /^api\/zones\/list\?.*&node=ns2\.c\.example$/.test(w.__pending[0].url), true);
+    check("without moving the URL off Administration", /^\/\?t=admin\./.test(url(w)), true);
+
+    showTab(w, "mainPanelTabListZones");
+    check("back on Zones, ns0's records are not up to be edited", w.$("#divEditZone").css("display"), "none");
+}
+
+console.log("\nClicking the tab that is already open keeps the view in the URL");
+{
+    const w = await bootReady(undefined, guardSeed);
+    startRouter(w);
+
+    showTab(w, "mainPanelTabListZones");
+    w.__pending.length = 0;
+
+    // on the list, the same click is a real reload, and still recorded
+    w.$("#txtZonesFilterName").val("abc");
+    w.refreshZones(true);
+    check("the list reloads", w.__pending.length === 1 && /^api\/zones\/list\?/.test(w.__pending[0].url), true);
+    check("and the URL follows it", url(w), "/?t=zones&fn=abc");
+    w.__pending.length = 0;   // a real upstream request: nothing to deliver
+    w.$("#txtZonesFilterName").val("");
+    w.$("#divViewZonesLoader").hide();
+    w.$("#divViewZones").show();
+
+    w.showEditZone("example.com", 1, "", "");
+    deliver(w);
+    check("in the zone", url(w), "/?t=zones&zone=example.com");
+
+    w.refreshZones(true);   // the Zones tab's own onclick
+    check("upstream loads nothing", w.__pending.length, 0);
+    check("the editor stays up", w.$("#divEditZone").css("display"), "block");
+    check("and the URL keeps the zone", url(w), "/?t=zones&zone=example.com");
+
+    // the same click while another zone is loading, both panes hidden
+    w.showEditZone("other.com", 1, "", "");
+    w.refreshZones(true);
+    deliver(w);
+    check("the zone that lands is the one recorded", url(w), "/?t=zones&zone=other.com");
+
+    showTab(w, "mainPanelTabListDhcp");
+    showTab(w, "dhcpTabListScopes");
+    w.showEditDhcpScope("s1");
+    check("in the scope", url(w), "/?t=dhcp.scopes&scope=s1");
+
+    w.refreshDhcpScopes(true);   // the Scopes sub-tab's own onclick
+    check("the scope stays up", w.$("#divDhcpEditScope").css("display"), "block");
+    check("and the URL keeps the scope", url(w), "/?t=dhcp.scopes&scope=s1");
+
+    w.refreshDhcpScopes();       // a real reload still lands on the list
+    check("a reload of the scopes is still recorded", url(w), "/?t=dhcp.scopes");
+}
+
+console.log("\nA log file that opens late does not take over another tab");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    showTab(w, "mainPanelTabListLogs");
+    w.viewLog("a.log");
+    check("a log opened on Logs is recorded", url(w), "/?t=logs.view&f=a.log");
+
+    showTab(w, "mainPanelTabListDashboard");
+    w.viewLog("b.log");   // refreshLogFilesList's answer, after the user moved on
+    check("one that opens after leaving Logs is not", url(w), "/?t=dashboard");
+}
+
+console.log("\nDNS Client Back restores the resolver too");
+{
+    const w = await bootReady();
+    startRouter(w);
+    const THIS_SERVER = "This Server {this-server}";
+
+    showTab(w, "mainPanelTabListDnsClient");
+    w.$("#txtDnsClientDomain").val("a.example");
+    w.resolveQuery();
+    check("a query on this server leaves the resolver out", url(w), "/?t=dnsclient&d=a.example");
+
+    showTab(w, "mainPanelTabListDashboard");
+    showTab(w, "mainPanelTabListDnsClient");
+    w.$("#txtDnsClientNameServer").val("1.1.1.1");
+    w.$("#txtDnsClientDomain").val("b.example");
+    w.resolveQuery();
+    check("one on another resolver names it", url(w), "/?t=dnsclient&s=1.1.1.1&d=b.example");
+
+    w.history.back();
+    await tick(50);
+    w.history.back();
+    await tick(50);
+    check("back at the first query", url(w), "/?t=dnsclient&d=a.example");
+    check("which is asked of this server again", w.$("#txtDnsClientNameServer").val(), THIS_SERVER);
+}
+
 // ------------------------------------------------------------------- result
 
 }

@@ -110,6 +110,10 @@ var Router = (function () {
     //visibility alone cannot say which view we are in.
     var zoneEditorRequested = false;
 
+    //whether the refreshZones() call in progress is one upstream returns from
+    //without loading anything; decided before the call, which hides the list
+    var zonesCallIsNoop = false;
+
     //Position of the current history entry, kept in history.state. popstate
     //does not say which way the user went or how far; comparing positions
     //does, and that is what lets a traversal be undone exactly. Nothing reads
@@ -818,8 +822,8 @@ var Router = (function () {
         },
 
         dnsclient: function (state) {
-            if (state.s != null)
-                $("#txtDnsClientNameServer").val(state.s);
+            //CAPTURE.dnsclient leaves the default out, so no s is that default
+            $("#txtDnsClientNameServer").val(state.s == null ? "This Server {this-server}" : state.s);
 
             $("#txtDnsClientDomain").val(state.d == null ? "" : state.d);
             $("#optDnsClientType").val(state.type == null ? "A" : state.type);
@@ -1010,8 +1014,15 @@ var Router = (function () {
             zoneEditorRequested = true;
         });
 
-        observe("refreshZones", function () {
-            zoneEditorRequested = false;
+        //Upstream returns without loading anything when asked with
+        //checkDisplay while the list is not up - the Zones tab's own onclick
+        //does, even from inside the editor - so that call leaves the view as
+        //it was. Runs before upstream, which hides the list when it does load.
+        observe("refreshZones", function (checkDisplay) {
+            zonesCallIsNoop = !!checkDisplay && ($("#divViewZones").css("display") === "none");
+
+            if (!zonesCallIsNoop)
+                zoneEditorRequested = false;
         });
 
         //when the session ends, stop recording but remember where the user was
@@ -1057,7 +1068,7 @@ var Router = (function () {
         });
 
         wrap("refreshZones", function (checkDisplay, pageNumber) {
-            if (!$("#mainPanelTabListZones").hasClass("active"))
+            if (!$("#mainPanelTabListZones").hasClass("active") || zonesCallIsNoop)
                 return;
 
             var state = { t: "zones" };
@@ -1077,7 +1088,9 @@ var Router = (function () {
         });
 
         wrap("viewLog", function (logFile) {
-            if (!$("#logsTabListLogViewer").hasClass("active"))
+            //the sub tab keeps its active class after the user leaves Logs, and
+            //this is called late, from the response that lists the log files
+            if (!$("#logsTabListLogViewer").hasClass("active") || !$("#mainPanelTabListLogs").hasClass("active"))
                 return;
 
             record({ t: "logs.view", f: logFile });
@@ -1114,8 +1127,10 @@ var Router = (function () {
             record({ t: "dhcp.scopes", scope: scopeName });
         });
 
-        wrap("refreshDhcpScopes", function () {
-            if (!$("#dhcpTabListScopes").hasClass("active"))
+        wrap("refreshDhcpScopes", function (checkDisplay) {
+            //upstream returns without loading anything when asked this way
+            //with a scope open - the Scopes tab's own onclick does
+            if (!$("#dhcpTabListScopes").hasClass("active") || (checkDisplay && ($("#divDhcpEditScope").css("display") !== "none")))
                 return;
 
             record({ t: "dhcp.scopes" });

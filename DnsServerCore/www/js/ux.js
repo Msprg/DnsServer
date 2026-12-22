@@ -694,8 +694,10 @@ var UX = (function () {
 
                 //Whatever Zones is showing came from a node that is no longer
                 //there, and the selector now names another. Neither the rows
-                //nor an open zone can be left up to be acted on.
-                if ((zonesNodeGone != null) && ($("#divEditZone").is(":visible") || $("#divViewZones").is(":visible")) && (typeof refreshZones === "function")) {
+                //nor an open zone can be left up to be acted on - including
+                //while another tab is on screen, which is where the node is
+                //removed from, so this goes by display rather than :visible.
+                if ((zonesNodeGone != null) && (($("#divEditZone").css("display") !== "none") || ($("#divViewZones").css("display") !== "none")) && (typeof refreshZones === "function")) {
                     refreshZones();
                     showAlert("warning", "Node Removed!", "The node " + zonesNodeGone + " is no longer part of the cluster. Showing the zones on " + $("#optZonesClusterNode").val() + ".");
                 }

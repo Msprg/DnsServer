@@ -1503,6 +1503,32 @@ var UX = (function () {
             settingsDirty = true;
         });
 
+        //Upstream signs the next user in without a reload. Edits left by the
+        //session that ended are not theirs to be asked about, and must not
+        //keep the next load of the settings from happening.
+        function forgetSettingsEdits() {
+            settingsDirty = false;
+            settingsNode = null;
+        }
+
+        var originalShowPageLogin = window.showPageLogin;
+
+        if (typeof originalShowPageLogin === "function") {
+            window.showPageLogin = function () {
+                forgetSettingsEdits();
+                return originalShowPageLogin.apply(this, arguments);
+            };
+        }
+
+        var originalShowPageMain = window.showPageMain;
+
+        if (typeof originalShowPageMain === "function") {
+            window.showPageMain = function () {
+                forgetSettingsEdits();
+                return originalShowPageMain.apply(this, arguments);
+            };
+        }
+
         //Upstream reloads the settings from two inline handlers that no tab
         //event announces: the Settings tab's onclick, which also fires while
         //the tab is already up, and the node selector's onchange.

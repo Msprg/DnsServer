@@ -1376,6 +1376,27 @@ console.log("\nUnsaved Settings: changing node is not an edit");
     check("and leaves", w.$("#mainPanelTabListDashboard").hasClass("active"), true);
 }
 
+console.log("\nUnsaved Settings: signing out drops the edits, the next user is not asked about them");
+{
+    const w = await bootSettings(false);
+    editSettings(w);
+    const loads = w.__settingsLoads;
+
+    // the session ends without a reload, and the next one starts on the
+    // Dashboard, as upstream's showPageLogin()/showPageMain() leave the tabs
+    w.showPageLogin();
+    w.$(".nav-tabs li").removeClass("active");
+    w.$(".tab-pane").removeClass("active");
+    w.$("#mainPanelTabListDashboard").addClass("active");
+    w.$("#mainPanelTabPaneDashboard").addClass("active");
+
+    w.$("#mainPanelTabListSettings").children("a")[0].click();
+    check("opening Settings does not ask", w.prompts.length, 0);
+    check("the settings are loaded", w.__settingsLoads, loads + 1);
+    deliver(w);
+    check("the previous session's edits are gone", settingsEdits(w), "server.example");
+}
+
 // ------------------------------------------------- router and ux view guards
 
 // Seeds for the section below. The shared stubs ignore checkDisplay, and the

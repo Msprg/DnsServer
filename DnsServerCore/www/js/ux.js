@@ -21,7 +21,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // Small quality of life additions that do not belong to any one screen:
 //
 //   - copy to clipboard buttons
-//   - a row of the zones this browser opens most often
+//   - a row of the zones the signed in user opens most often
 //   - remembering how many rows per page the user likes
 //   - a warning before walking away from unsaved DNS settings
 //   - cluster node selectors that stay where the user put them, and a zone
@@ -36,7 +36,7 @@ var UX = (function () {
     "use strict";
 
     var RECENT_ZONES_KEY = "recentZones"; //superseded by ZONE_USAGE_KEY; read once, to migrate
-    var ZONE_USAGE_KEY = "zoneUsage";
+    var ZONE_USAGE_KEY = "zoneUsage"; //per user: stored as "zoneUsage:<username>"; the bare key is read once, to migrate
     var ZONE_USAGE_MAX = 50; //entries kept in storage
     var ZONE_CHIPS_MAX = 6; //chips offered; how many are actually shown is down to the width of the row
 
@@ -251,12 +251,50 @@ var UX = (function () {
 
     // ----------------------------------------------------- most used zones
 
-    //{ "example.com": { n: <times opened>, t: <last opened, ms> } }
-    function readZoneUsage() {
+    //The row belongs to whoever is signed in, not to the browser: users share
+    //a console tab, and upstream signs the next one in without reloading the
+    //page. Null while nobody is, which leaves the row empty and storage alone.
+    function zoneUsageKey() {
+        if ((typeof sessionData === "undefined") || (sessionData == null) || (typeof sessionData.username !== "string") || (sessionData.username === ""))
+            return null;
+
+        followUsernameChange(sessionData.token, sessionData.username);
+        return ZONE_USAGE_KEY + ":" + sessionData.username;
+    }
+
+    //Upstream changes sessionData.username in place when the signed in user
+    //is renamed (an admin renaming themselves, or the profile re-read after a
+    //rename elsewhere). Same session, new name: the row moves with the user,
+    //so it is not left behind for whoever gets the old name next.
+    var zoneUsageOwner = null; //{ token, username } the row was last read for
+
+    function followUsernameChange(token, username) {
+        var owner = zoneUsageOwner;
+        zoneUsageOwner = { token: token, username: username };
+
+        if ((owner == null) || (token == null) || (owner.token !== token) || (owner.username === username))
+            return;
+
+        try {
+            var oldKey = ZONE_USAGE_KEY + ":" + owner.username;
+            var stored = localStorage.getItem(oldKey);
+
+            if (stored != null) {
+                //anything kept under the new name belonged to an earlier holder of it
+                localStorage.setItem(ZONE_USAGE_KEY + ":" + username, stored);
+                localStorage.removeItem(oldKey);
+            }
+        }
+        catch (e) {
+            //storage disabled; the feature is optional
+        }
+    }
+
+    function parseZoneUsage(key) {
         var usage = null;
 
         try {
-            usage = JSON.parse(localStorage.getItem(ZONE_USAGE_KEY));
+            usage = JSON.parse(localStorage.getItem(key));
         }
         catch (e) {
             usage = null;
@@ -265,7 +303,44 @@ var UX = (function () {
         if ((usage != null) && (typeof usage === "object") && !Array.isArray(usage))
             return usage;
 
-        return migrateRecentZones();
+        return null;
+    }
+
+    //{ "example.com": { n: <times opened>, t: <last opened, ms> } }
+    function readZoneUsage() {
+        var key = zoneUsageKey();
+
+        if (key == null)
+            return {};
+
+        var usage = parseZoneUsage(key);
+
+        if (usage != null)
+            return usage;
+
+        return migrateBrowserZoneUsage();
+    }
+
+    //Before the row was per user it was kept under the bare key, for the whole
+    //browser. There is no telling whose visits those were, so the first user
+    //to sign in here inherits them and the bare key goes: handing a copy to
+    //every user would keep the leak going, and dropping it would empty the row
+    //for the usual case of one person on their own browser.
+    function migrateBrowserZoneUsage() {
+        var usage = parseZoneUsage(ZONE_USAGE_KEY);
+
+        if (usage == null)
+            return migrateRecentZones();
+
+        try {
+            localStorage.removeItem(ZONE_USAGE_KEY);
+        }
+        catch (e) {
+            //nothing to remove
+        }
+
+        writeZoneUsage(usage);
+        return usage;
     }
 
     //this row replaced a dropdown that kept a plain most-recent-first list;
@@ -296,8 +371,13 @@ var UX = (function () {
     }
 
     function writeZoneUsage(usage) {
+        var key = zoneUsageKey();
+
+        if (key == null)
+            return; //nobody signed in to keep it for
+
         try {
-            localStorage.setItem(ZONE_USAGE_KEY, JSON.stringify(usage));
+            localStorage.setItem(key, JSON.stringify(usage));
         }
         catch (e) {
             //storage full or disabled; the feature is optional
@@ -416,6 +496,55 @@ var UX = (function () {
         });
 
         renderZoneChips();
+
+        //Both of upstream's renames of the signed in user land in a modal
+        //(User Details' save, My Profile's re-read), so look for a new name as
+        //it closes, before a sign out or reload can leave the row behind.
+        $(document).on("hide.bs.modal", function () {
+            try {
+                zoneUsageKey();
+            }
+            catch (e) {
+                //the row is optional
+            }
+        });
+
+        //The row is drawn at page load, before anyone signs in, so it fills
+        //in once someone has. On sign out it is emptied: the next user gets
+        //their own row, and the zone left open is not a visit of theirs.
+        var originalShowPageLogin = window.showPageLogin;
+
+        if (typeof originalShowPageLogin === "function") {
+            window.showPageLogin = function () {
+                try {
+                    zoneInView = null;
+                    zoneUsageOwner = null;
+                    $(".frequent-zones").empty();
+                }
+                catch (e) {
+                    //never stand between the user and the login page
+                }
+
+                return originalShowPageLogin.apply(this, arguments);
+            };
+        }
+
+        var originalShowPageMain = window.showPageMain;
+
+        if (typeof originalShowPageMain === "function") {
+            window.showPageMain = function () {
+                var result = originalShowPageMain.apply(this, arguments);
+
+                try {
+                    renderZoneChips();
+                }
+                catch (e) {
+                    //the row is optional
+                }
+
+                return result;
+            };
+        }
     }
 
     function openZone(zone) {
@@ -694,8 +823,10 @@ var UX = (function () {
 
                 //Whatever Zones is showing came from a node that is no longer
                 //there, and the selector now names another. Neither the rows
-                //nor an open zone can be left up to be acted on.
-                if ((zonesNodeGone != null) && ($("#divEditZone").is(":visible") || $("#divViewZones").is(":visible")) && (typeof refreshZones === "function")) {
+                //nor an open zone can be left up to be acted on - including
+                //while another tab is on screen, which is where the node is
+                //removed from, so this goes by display rather than :visible.
+                if ((zonesNodeGone != null) && (($("#divEditZone").css("display") !== "none") || ($("#divViewZones").css("display") !== "none")) && (typeof refreshZones === "function")) {
                     refreshZones();
                     showAlert("warning", "Node Removed!", "The node " + zonesNodeGone + " is no longer part of the cluster. Showing the zones on " + $("#optZonesClusterNode").val() + ".");
                 }
@@ -1394,10 +1525,70 @@ var UX = (function () {
 
     // ------------------------------------------------ unsaved settings guard
 
+    var settingsNode = null; //node the settings on screen were loaded from
+
+    //true when there is nothing unsaved, or the user agreed to discard it
+    function confirmDiscardSettings(question) {
+        if (!settingsDirty)
+            return true;
+
+        if (!window.confirm("You have unsaved changes in Settings. " + (question == null ? "Discard them?" : question)))
+            return false;
+
+        settingsDirty = false;
+        return true;
+    }
+
     function initSettingsGuard() {
-        $("#mainPanelTabPaneSettings").on("input change", "input, select, textarea", function () {
+        //the node selector picks which settings to show, it is not one of them
+        $("#mainPanelTabPaneSettings").on("input change", "input, select:not(.cluster-node-dropdown), textarea", function () {
             settingsDirty = true;
         });
+
+        //Upstream signs the next user in without a reload. Edits left by the
+        //session that ended are not theirs to be asked about, and must not
+        //keep the next load of the settings from happening.
+        function forgetSettingsEdits() {
+            settingsDirty = false;
+            settingsNode = null;
+        }
+
+        var originalShowPageLogin = window.showPageLogin;
+
+        if (typeof originalShowPageLogin === "function") {
+            window.showPageLogin = function () {
+                forgetSettingsEdits();
+                return originalShowPageLogin.apply(this, arguments);
+            };
+        }
+
+        var originalShowPageMain = window.showPageMain;
+
+        if (typeof originalShowPageMain === "function") {
+            window.showPageMain = function () {
+                forgetSettingsEdits();
+                return originalShowPageMain.apply(this, arguments);
+            };
+        }
+
+        //Upstream reloads the settings from two inline handlers that no tab
+        //event announces: the Settings tab's onclick, which also fires while
+        //the tab is already up, and the node selector's onchange.
+        var originalRefreshDnsSettings = window.refreshDnsSettings;
+
+        if (typeof originalRefreshDnsSettings === "function") {
+            window.refreshDnsSettings = function () {
+                if (!confirmDiscardSettings()) {
+                    //the selector has already moved; the settings have not
+                    if (settingsNode != null)
+                        $("#optSettingsClusterNode").val(settingsNode);
+
+                    return undefined;
+                }
+
+                return originalRefreshDnsSettings.apply(this, arguments);
+            };
+        }
 
         //a fresh load of the settings, including the reload that follows a
         //successful save, means there is nothing pending any more
@@ -1407,6 +1598,7 @@ var UX = (function () {
             window.loadDnsSettings = function () {
                 var result = originalLoadDnsSettings.apply(this, arguments);
                 settingsDirty = false;
+                settingsNode = $("#optSettingsClusterNode").val();
 
                 //Upstream points the selector at the node that answered, and
                 //then switches sub tab for the cluster or node layout, both
@@ -1434,9 +1626,7 @@ var UX = (function () {
             if ((targetId == null) || (targetId.indexOf("mainPanelTabList") !== 0) || (targetId === "mainPanelTabListSettings"))
                 return;
 
-            if (window.confirm("You have unsaved changes in Settings. Leave the tab and discard them?"))
-                settingsDirty = false;
-            else
+            if (!confirmDiscardSettings("Leave the tab and discard them?"))
                 e.preventDefault();
         });
 
@@ -1585,6 +1775,11 @@ var UX = (function () {
         copyText: copyText,
         openZone: openZone,
 
+        //asked by the router before back/forward moves Settings to another node
+        confirmDiscardSettings: function () {
+            return confirmDiscardSettings();
+        },
+
         //exposed for the regression tests and for anyone wanting to reset the row
         zoneUsage: function () {
             return rankZones(readZoneUsage());
@@ -1592,6 +1787,11 @@ var UX = (function () {
 
         forgetAllZones: function () {
             try {
+                var key = zoneUsageKey();
+
+                if (key != null)
+                    localStorage.removeItem(key);
+
                 localStorage.removeItem(ZONE_USAGE_KEY);
                 localStorage.removeItem(RECENT_ZONES_KEY);
             }

@@ -13,7 +13,7 @@ as mechanical to re-apply as possible.
 | Global search across every zone's records, by name, record data or comment | `DnsServerCore/www/js/search.js` + `DnsServerCore/WebServiceZonesApiSearch.cs` |
 | Zone record search: fuzzy instead of exact, matching values and comments too, filtering the table as you type | `DnsServerCore/www/js/search.js` |
 | Type anywhere to search &mdash; the zone's own filter while a zone is open, the header box otherwise | `DnsServerCore/www/js/search.js` |
-| Copy to clipboard, a row of the most used zones on both the zone list and the zone editor, unsaved settings guard, working page size selects | `DnsServerCore/www/js/ux.js` |
+| Copy to clipboard, a row of the signed in user's most used zones on both the zone list and the zone editor, unsaved settings guard, working page size selects | `DnsServerCore/www/js/ux.js` |
 | Cluster: the zone editor's node selector switches node in place, keeping the zone, search, page and scroll position; a read-only copy says so and offers the primary node in one click; node selectors no longer move when another browser tab or a rebuild touches them | `DnsServerCore/www/js/ux.js` |
 | Cluster: the node is part of the URL, so reload, bookmarks, shared links and back/forward reopen a view on the node it was on | `DnsServerCore/www/js/router.js` |
 | Dashboard drill-downs open Query Logs on the dashboard's node and time range, and Back returns to the dashboard; the Dashboard tab refreshes when clicked | `DnsServerCore/www/js/ux.js`, `DnsServerCore/www/js/router.js` |
@@ -108,11 +108,15 @@ Conflicts should be rare and confined to the table above. After merging:
    signatures: `showEditZone`, `showEditZonePage`, `refreshZones`,
    `refreshCachedZonesList`, `refreshAllowedZonesList`, `refreshBlockedZonesList`,
    `resolveQuery`, `viewLog`, `queryLogs`, `showEditDhcpScope`,
-   `refreshDhcpScopes`, `loadDnsSettings`, `showPageLogin`,
-   `updateAllClusterNodeDropDowns`, `showQueryLogs`, `showAbout`,
+   `refreshDhcpScopes`, `refreshDnsSettings`, `loadDnsSettings`, `showPageLogin`,
+   `showPageMain`, `updateAllClusterNodeDropDowns`, `showQueryLogs`, `showAbout`,
    `showAddRecordModal`, `showEditRecordModal`, `addRecord`, `updateRecord`.
    The fork also calls `refreshDashboard` and relies on the inline `onchange`
-   of `optLogsClusterNode`.
+   of `optLogsClusterNode`. The unsaved settings guard wraps
+   `refreshDnsSettings()` so that it asks before discarding edits, which
+   covers the two reloads no tab event announces: the Settings tab's inline
+   `onclick` (it fires on the tab that is already up, too) and the inline
+   `onchange` of `optSettingsClusterNode`.
 
    The cluster work depends on three more upstream facts: every zone operation
    reads its node from `optZonesClusterNode` (the editor's own selector is
@@ -140,6 +144,26 @@ Conflicts should be rare and confined to the table above. After merging:
    That file lists every asset by hand instead of globbing, so an undeclared
    asset builds fine and then 404s at runtime. `tools/check-fork.py` checks
    this.
+6. Bump `TECHNITIUM_LIBRARY_REF` in `.github/workflows/docker-publish.yml` to
+   the TechnitiumLibrary commit the merged upstream was built with. CI builds
+   against that pinned commit, not the library's `master`, so an image can be
+   rebuilt exactly and nothing unreviewed slips in. Take the newest library
+   commit made before upstream's newest commit (the two repositories are
+   committed together on release day):
+
+   ```bash
+   git clone --filter=blob:none --no-checkout \
+       https://github.com/TechnitiumSoftware/TechnitiumLibrary.git tl
+   git -C tl log -1 --format='%H %cI %s' \
+       --before="$(git log -1 --format=%cI upstream/master)" origin/master
+   ```
+
+   Sanity check the pick: around a release the library has an "assembly
+   version updated for release" commit a little before DnsServer's own, and
+   `git -C tl diff --stat <that commit> <your pick>` should show nothing but
+   docs. Update the comment above the variable with the dates. A manual run
+   of the workflow can still build against another ref through its
+   `technitium_library_ref` input.
 
 ### Web console regression tests
 
@@ -165,7 +189,9 @@ node tools/test-webapp.js
 node tools/test-webapp-real.js   # the cluster node switch, through upstream's real scripts
 ```
 
-Both this and the check below run in CI before the image is built.
+Both this and the check below run in CI before the image is built, and the
+zone transfer test (`tools/test-root-zone-sync.py`, see below) runs against a
+single-arch test image before the multi-arch image is pushed.
 
 ### Automated post-merge check
 
@@ -200,7 +226,9 @@ changes arrive by IXFR, which carries only the change itself.
 
 `tools/test-root-zone-sync.py <image>` checks it on a two-node Docker setup
 (custom root Primary, `.` Forwarder through a Catalog, and a normal zone, over
-AXFR, IXFR and Resync). Upstream's build fails 7 of the 26 checks in those
+AXFR, IXFR and Resync). CI runs it on every build, pull requests included,
+against a linux/amd64 image loaded into the runner's docker, and pushes nothing
+if a check fails. Upstream's build fails 7 of the 26 checks in those
 sections, the fixed build passes all of them. When the fix went in, two more checks were run by
 hand. The real IANA root zone was transferred into both builds with ZONEMD
 validation on, and the resulting 27,939-record AXFR was byte-identical with
@@ -306,6 +334,33 @@ Not worth the merge surface. Better reported upstream than carried here.
 - A cold deep link to a Cache, Allowed or Blocked domain still races the
   default root load `showPageMain()` issues for those tabs. Guarding it means
   more hunks in `main.js`, as was done for Zones.
+- The most used zones row is kept per user, in `localStorage` under
+  `zoneUsage:<username>` (from `sessionData.username`), and is drawn once
+  `showPageMain()` has run; signing out empties it. Before that it was one
+  row per browser under the bare `zoneUsage` key. That key is handed whole to
+  the first user who signs in after the upgrade, and then removed: there is no
+  telling whose visits it held, a copy for everyone would keep the leak, and
+  dropping it would empty the row for the usual case of one person on their
+  own browser. The older `recentZones` list migrates the same way. A user
+  renamed while signed in on this browser takes the row along to the new name
+  (checked as upstream's User Details or My Profile modal closes);
+  one renamed while not signed in here leaves it under the old name, for
+  whoever holds that name next, since the session carries no stable user id.
+- Signing out (anything that reaches `showPageLogin()`) empties the header
+  search box, closes its results, forgets the cached answer and drops any
+  search still pending or in flight, since upstream signs the next user in
+  without a reload. A cached answer is also tied to its query and node, so
+  focusing the box after a node change asks the server again. Search results
+  never show, and the zone filter never matches on, a record field whose name
+  contains `password` or `secret` (today that is the FWD record's
+  `proxyPassword`, which upstream's table masks too). The server's record
+  search does not match a FWD record's proxy password either, so a search for
+  it does not confirm a guess.
+- The header search drops a superseded search's answer but does not abort its
+  request, so the server still runs that scan to the end (at most its 3 second
+  budget). Upstream's `HTTPRequest()` does not hand back the request to abort,
+  and its error handler would raise an alert for an aborted one. The server
+  stops scanning only when the connection closes, such as on page close.
 - The `Docker Publish` workflow is the build of record: there is no .NET SDK and
   no sibling `TechnitiumLibrary` checkout in this working copy, so nothing here
   compiles locally. Push, and let CI tell you.

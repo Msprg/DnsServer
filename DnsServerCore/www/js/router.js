@@ -110,6 +110,10 @@ var Router = (function () {
     //visibility alone cannot say which view we are in.
     var zoneEditorRequested = false;
 
+    //whether the refreshZones() call in progress is one upstream returns from
+    //without loading anything; decided before the call, which hides the list
+    var zonesCallIsNoop = false;
+
     //Position of the current history entry, kept in history.state. popstate
     //does not say which way the user went or how far; comparing positions
     //does, and that is what lets a traversal be undone exactly. Nothing reads
@@ -681,7 +685,8 @@ var Router = (function () {
 
     //activates a tab without firing its inline onclick handler, so that the
     //restore logic below stays in full control of what gets loaded and in
-    //what order
+    //what order. False when the tab did not end up active, which includes a
+    //show.bs.tab handler vetoing it (js/ux.js, for unsaved settings).
     function activateTab(elementId) {
         var li = $("#" + elementId);
 
@@ -689,10 +694,32 @@ var Router = (function () {
             return false;
 
         li.children("a").first().tab("show");
-        return true;
+        return li.hasClass("active");
     }
 
+    //whether applyNode() would move the route's selector to another node
+    function changesNode(state) {
+        if (!isCluster() || (state.node == null) || (state.node === ""))
+            return false;
+
+        var select = nodeSelectFor(state.t);
+
+        if ((select == null) || (select.val() === state.node))
+            return false;
+
+        return select.children("option").filter(function () {
+            return this.value === state.node;
+        }).length > 0;
+    }
+
+    //True when the last applyState() left the view alone because the user
+    //chose to stay with unsaved changes, as opposed to the state not being
+    //one this user can open.
+    var applyRefused = false;
+
     function applyState(state) {
+        applyRefused = false;
+
         if (state == null)
             return false;
 
@@ -702,11 +729,28 @@ var Router = (function () {
         if ((tab == null) || !canView(route.tab))
             return false;
 
+        //Settings already on screen, on the same node, only needs its sub tab
+        //moved. Reloading it would throw away whatever is being edited. On
+        //another node it is a reload, so ask first, before anything moves.
+        var stayed = false;
+
+        if ((tab.group === "settings") && $("#mainPanelTabList" + tab.id).hasClass("active")) {
+            if (!changesNode(state))
+                stayed = true;
+            else if ((typeof UX !== "undefined") && (typeof UX.confirmDiscardSettings === "function") && !UX.confirmDiscardSettings()) {
+                applyRefused = true;
+                return false;
+            }
+        }
+
         var applied = false;
 
         suppress(function () {
-            if (!activateTab("mainPanelTabList" + tab.id))
+            if (!activateTab("mainPanelTabList" + tab.id)) {
+                //visible, yet not activated: the user chose to stay put
+                applyRefused = $("#mainPanelTabList" + tab.id).is(":visible");
                 return;
+            }
 
             var activeSub = route.sub;
 
@@ -718,7 +762,8 @@ var Router = (function () {
                         //now is the previous node's layout. The load below
                         //sets it again for the node about to be applied, and
                         //falls back to General where the tab does not exist.
-                        if (tab.group === "settings")
+                        //Without a load (stayed) what is hidden is current.
+                        if ((tab.group === "settings") && !stayed)
                             $("#settingsTabList" + sub.id).show();
 
                         activateTab(tab.group + "TabList" + sub.id);
@@ -739,7 +784,7 @@ var Router = (function () {
 
             var restore = RESTORE[route.tab];
             if (restore != null)
-                restore(state, activeSub);
+                restore(state, activeSub, stayed);
 
             applied = true;
         });
@@ -818,8 +863,8 @@ var Router = (function () {
         },
 
         dnsclient: function (state) {
-            if (state.s != null)
-                $("#txtDnsClientNameServer").val(state.s);
+            //CAPTURE.dnsclient leaves the default out, so no s is that default
+            $("#txtDnsClientNameServer").val(state.s == null ? "This Server {this-server}" : state.s);
 
             $("#txtDnsClientDomain").val(state.d == null ? "" : state.d);
             $("#optDnsClientType").val(state.type == null ? "A" : state.type);
@@ -831,8 +876,9 @@ var Router = (function () {
                 resolveQuery();
         },
 
-        settings: function () {
-            refreshDnsSettings();
+        settings: function (state, sub, stayed) {
+            if (!stayed)
+                refreshDnsSettings();
         },
 
         dhcp: function (state, sub) {
@@ -1010,8 +1056,15 @@ var Router = (function () {
             zoneEditorRequested = true;
         });
 
-        observe("refreshZones", function () {
-            zoneEditorRequested = false;
+        //Upstream returns without loading anything when asked with
+        //checkDisplay while the list is not up - the Zones tab's own onclick
+        //does, even from inside the editor - so that call leaves the view as
+        //it was. Runs before upstream, which hides the list when it does load.
+        observe("refreshZones", function (checkDisplay) {
+            zonesCallIsNoop = !!checkDisplay && ($("#divViewZones").css("display") === "none");
+
+            if (!zonesCallIsNoop)
+                zoneEditorRequested = false;
         });
 
         //when the session ends, stop recording but remember where the user was
@@ -1057,7 +1110,7 @@ var Router = (function () {
         });
 
         wrap("refreshZones", function (checkDisplay, pageNumber) {
-            if (!$("#mainPanelTabListZones").hasClass("active"))
+            if (!$("#mainPanelTabListZones").hasClass("active") || zonesCallIsNoop)
                 return;
 
             var state = { t: "zones" };
@@ -1077,7 +1130,9 @@ var Router = (function () {
         });
 
         wrap("viewLog", function (logFile) {
-            if (!$("#logsTabListLogViewer").hasClass("active"))
+            //the sub tab keeps its active class after the user leaves Logs, and
+            //this is called late, from the response that lists the log files
+            if (!$("#logsTabListLogViewer").hasClass("active") || !$("#mainPanelTabListLogs").hasClass("active"))
                 return;
 
             record({ t: "logs.view", f: logFile });
@@ -1114,8 +1169,10 @@ var Router = (function () {
             record({ t: "dhcp.scopes", scope: scopeName });
         });
 
-        wrap("refreshDhcpScopes", function () {
-            if (!$("#dhcpTabListScopes").hasClass("active"))
+        wrap("refreshDhcpScopes", function (checkDisplay) {
+            //upstream returns without loading anything when asked this way
+            //with a scope open - the Scopes tab's own onclick does
+            if (!$("#dhcpTabListScopes").hasClass("active") || (checkDisplay && ($("#divDhcpEditScope").css("display") !== "none")))
                 return;
 
             record({ t: "dhcp.scopes" });
@@ -1271,6 +1328,26 @@ var Router = (function () {
         var undoingTraversal = false;
         var undoingTimer = null;
 
+        //steps history back to the entry the screen still shows, so it is
+        //exactly what it was before Back (or Forward) was pressed
+        function undoTraversal(arrivedAt) {
+            if (indexKnown && (arrivedAt != null) && (arrivedAt !== entryIndex)) {
+                undoingTraversal = true;
+                window.history.go(entryIndex - arrivedAt);
+
+                //a go() that leads nowhere fires nothing, and the next
+                //real navigation must not be mistaken for its return
+                undoingTimer = setTimeout(function () {
+                    undoingTraversal = false;
+                }, 1000);
+            }
+            else if (currentState != null) {
+                //an entry from before positions were kept: the best that
+                //can be done is to put the current view back on top
+                pushEntry(buildUrl(currentState));
+            }
+        }
+
         window.addEventListener("popstate", function (e) {
             if (!started)
                 return;
@@ -1302,25 +1379,13 @@ var Router = (function () {
 
             if (dialogs.length > 0) {
                 dialogs.modal("hide");
-
-                if (indexKnown && (arrivedAt != null) && (arrivedAt !== entryIndex)) {
-                    undoingTraversal = true;
-                    window.history.go(entryIndex - arrivedAt);
-
-                    //a go() that leads nowhere fires nothing, and the next
-                    //real navigation must not be mistaken for its return
-                    undoingTimer = setTimeout(function () {
-                        undoingTraversal = false;
-                    }, 1000);
-                }
-                else if (currentState != null) {
-                    //an entry from before positions were kept: the best that
-                    //can be done is to put the current view back on top
-                    pushEntry(buildUrl(currentState));
-                }
-
+                undoTraversal(arrivedAt);
                 return;
             }
+
+            //the entry being left, should the user choose to stay on it
+            var leftIndex = entryIndex;
+            var leftIndexKnown = indexKnown;
 
             if (arrivedAt != null) {
                 entryIndex = arrivedAt;
@@ -1338,6 +1403,16 @@ var Router = (function () {
             }
 
             if (!applyState(state)) {
+                //Asked about unsaved settings, the user stayed. The screen,
+                //and the router with it, is still on the entry that was left;
+                //recording it here would overwrite the one arrived at.
+                if (applyRefused) {
+                    entryIndex = leftIndex;
+                    indexKnown = leftIndexKnown;
+                    undoTraversal(arrivedAt);
+                    return;
+                }
+
                 //the URL points at something this user cannot see any more
                 currentState = null;
                 recordCurrent(true);

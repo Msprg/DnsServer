@@ -85,7 +85,7 @@ function boot(startUrl, seed) {
 
     // minimal stand-ins for the parts of the console the router talks to
     window.eval(`
-        var sessionData = { token: "t", info: { permissions: {} } };
+        var sessionData = { token: "t", username: "admin", info: { permissions: {} } };
         ["Dashboard","Zones","Cache","Allowed","Blocked","Apps","DnsClient",
          "Settings","DhcpServer","Administration","Logs"].forEach(function (s) {
             sessionData.info.permissions[s] = { canView: true };
@@ -671,7 +671,7 @@ console.log("\nThe zone row ranks by how often a zone is opened");
     check("the most opened zone leads, not the most recent one",
         w.UX.zoneUsage().join(","), "busy.example,quiet.example");
     check("paging inside a zone is not counted as reopening it",
-        JSON.parse(w.localStorage.getItem("zoneUsage"))["busy.example"].n, 3);
+        JSON.parse(w.localStorage.getItem("zoneUsage:admin"))["busy.example"].n, 3);
 
     check("a chip per zone", w.$("#divFrequentZones .zone-chip").length, 2);
     check("leader first", w.$("#divFrequentZones .zone-chip-open").first().attr("data-zone"), "busy.example");
@@ -1159,6 +1159,775 @@ console.log("\nBack and forward");
 
     w.history.back();
     // jsdom applies history changes asynchronously
+}
+
+// ------------------------------------------------ unsaved settings guard
+
+// A Settings load that goes through HTTPRequest the way upstream's does, so
+// that it is only drawn on deliver(), and that counts the loads asked for.
+function settingsSeed(window) {
+    window.eval(`
+        window.__settingsLoads = 0;
+
+        function refreshDnsSettings() {
+            window.__settingsLoads++;
+
+            // as upstream: the form is hidden until the answer is drawn
+            $("#divDnsSettings").hide();
+            $("#divDnsSettingsLoader").show();
+
+            var request = {};
+            request.deliver = function () { request.success(); };
+            request.success = function () {
+                loadDnsSettings({});
+                $("#divDnsSettingsLoader").hide();
+                $("#divDnsSettings").show();
+            };
+            request.error = function () {
+                $("#divDnsSettingsLoader").hide();
+                $("#divDnsSettings").show();
+            };
+
+            HTTPRequest(request);
+        }
+
+        // as upstream: a load overwrites whatever the form holds
+        function loadDnsSettings() {
+            $("#txtDnsServerDomain").val("server.example");
+        }
+    `);
+}
+
+function clusterSettingsSeed(window) {
+    clusterSeed(window);
+    settingsSeed(window);
+}
+
+// jsdom does not compile inline handlers, so put back the two upstream's
+// index.html gives Settings, as handler properties, which it does run
+function settingsInlineHandlers(window) {
+    window.$("#mainPanelTabListSettings").children("a")[0].onclick = function () { window.refreshDnsSettings(); };
+    window.$("#optSettingsClusterNode")[0].onchange = function () { window.refreshDnsSettings(); };
+}
+
+async function bootSettings(cluster) {
+    const w = await bootReady("/", cluster ? clusterSettingsSeed : settingsSeed);
+    if (cluster)
+        w.updateAllClusterNodeDropDowns();
+    settingsInlineHandlers(w);
+    startRouter(w);
+
+    w.prompts = [];
+    w.answer = false;
+    w.confirm = function (text) { w.prompts.push(text); return w.answer; };
+
+    w.$("#mainPanelTabListSettings").children("a")[0].click();
+    deliver(w);
+    await tick(5);   // the router re-reads the view after a load
+    return w;
+}
+
+function editSettings(window) {
+    window.$("#txtDnsServerDomain").val("edited.example").trigger("input");
+}
+
+const settingsEdits = (window) => window.$("#txtDnsServerDomain").val();
+
+console.log("\nUnsaved Settings: Back to another sub tab keeps the edits");
+{
+    const w = await bootSettings(false);
+    const general = url(w);
+    w.$("#settingsTabListRecursion").children("a")[0].click();
+    check("on a settings sub tab", url(w), "/?t=settings.recursion");
+
+    editSettings(w);
+    const loads = w.__settingsLoads;
+    w.history.back();
+    await tick(50);
+    deliver(w);
+    check("back to the first sub tab", url(w), general);
+    check("which is on screen", w.$("#settingsTabListGeneral").hasClass("active"), true);
+    check("without loading the settings again", w.__settingsLoads, loads);
+    check("or asking", w.prompts.length, 0);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+
+    w.$("#mainPanelTabListDashboard").children("a")[0].click();
+    check("and leaving the tab still asks about them", w.prompts.length, 1);
+    check("and stays when told not to leave", w.$("#mainPanelTabListSettings").hasClass("active"), true);
+}
+
+console.log("\nUnsaved Settings: Back to another sub tab on another node asks first");
+{
+    const w = await bootSettings(true);
+    const first = w.$("#optSettingsClusterNode").val();
+    const second = first === "ns1.c.example" ? "ns0.c.example" : "ns1.c.example";
+
+    w.$("#settingsTabListRecursion").children("a")[0].click();
+    w.$("#optSettingsClusterNode").val(second).trigger("change");
+    deliver(w);
+    await tick(5);
+    const there = url(w);
+    check("the node is in the URL", there, "/?t=settings.recursion&node=" + second);
+
+    editSettings(w);
+    const loads = w.__settingsLoads;
+    w.history.back();
+    await tick(50);
+    await tick(50);   // and the hop that undoes it
+    check("asks once", w.prompts.length, 1);
+    check("declined: the address bar is where it was", url(w), there);
+    check("as is the router", w.Router.current().t + "@" + w.Router.current().node, "settings.recursion@" + second);
+    check("and the node", w.$("#optSettingsClusterNode").val(), second);
+    check("and the sub tab", w.$("#settingsTabListRecursion").hasClass("active"), true);
+    check("nothing is loaded", w.__settingsLoads, loads);
+    deliver(w);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+
+    w.answer = true;
+    w.history.back();
+    await tick(50);
+    check("accepted: back it goes", url(w), "/?t=settings.general&node=" + first);
+    check("to the node it was on", w.$("#optSettingsClusterNode").val(), first);
+    check("whose settings are loaded", w.__settingsLoads, loads + 1);
+    check("asking only the once", w.prompts.length, 2);
+}
+
+console.log("\nUnsaved Settings: Back to another tab, declined, stays");
+{
+    const w = await bootSettings(false);
+    let dashboards = 0;
+    w.refreshDashboard = function () { dashboards++; };
+
+    const there = url(w);
+    const position = w.history.state.i;
+    editSettings(w);
+    w.history.back();
+    await tick(50);
+    await tick(50);
+    check("asks", w.prompts.length, 1);
+    check("declined: still on Settings", w.$("#mainPanelTabListSettings").hasClass("active"), true);
+    check("the address bar says so", url(w), there);
+    check("as does the router", w.Router.current().t, "settings.general");
+    check("at the same history entry", w.history.state.i, position);
+    check("the dashboard is not loaded behind it", dashboards, 0);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+
+    w.answer = true;
+    w.history.back();
+    await tick(50);
+    check("accepted: back to the dashboard", url(w), "/?t=dashboard");
+    check("which is loaded", dashboards, 1);
+    check("which is on screen", w.$("#mainPanelTabListDashboard").hasClass("active"), true);
+}
+
+console.log("\nUnsaved Settings: clicking the Settings tab again asks before reloading");
+{
+    const w = await bootSettings(false);
+    editSettings(w);
+    const loads = w.__settingsLoads;
+
+    w.$("#mainPanelTabListSettings").children("a")[0].click();
+    check("asks", w.prompts.length, 1);
+    check("declined: nothing is loaded", w.__settingsLoads, loads);
+    deliver(w);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+
+    w.$("#mainPanelTabListDashboard").children("a")[0].click();
+    check("and are still guarded", w.prompts.length, 2);
+
+    w.answer = true;
+    w.$("#mainPanelTabListSettings").children("a")[0].click();
+    check("accepted: the settings are loaded again", w.__settingsLoads, loads + 1);
+    deliver(w);
+    w.$("#mainPanelTabListDashboard").children("a")[0].click();
+    check("with nothing left to ask about", w.prompts.length, 3);
+}
+
+console.log("\nUnsaved Settings: changing node asks before loading another node's settings");
+{
+    const w = await bootSettings(true);
+    const first = w.$("#optSettingsClusterNode").val();
+    const second = first === "ns1.c.example" ? "ns0.c.example" : "ns1.c.example";
+    const there = url(w);
+    editSettings(w);
+    const loads = w.__settingsLoads;
+
+    w.$("#optSettingsClusterNode").val(second).trigger("change");
+    check("asks", w.prompts.length, 1);
+    check("declined: the selector goes back", w.$("#optSettingsClusterNode").val(), first);
+    check("nothing is loaded", w.__settingsLoads, loads);
+    check("the URL keeps the node", url(w), there);
+    deliver(w);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+}
+
+console.log("\nUnsaved Settings: changing node is not an edit");
+{
+    const w = await bootSettings(true);
+    const first = w.$("#optSettingsClusterNode").val();
+    const second = first === "ns1.c.example" ? "ns0.c.example" : "ns1.c.example";
+
+    w.$("#optSettingsClusterNode").val(second).trigger("change");
+    check("loads the node's settings", w.__pending.length, 1);
+    w.__pending.shift().error();   // the node does not answer
+
+    w.$("#mainPanelTabListDashboard").children("a")[0].click();
+    check("leaving afterwards does not ask", w.prompts.length, 0);
+    check("and leaves", w.$("#mainPanelTabListDashboard").hasClass("active"), true);
+}
+
+console.log("\nUnsaved Settings: signing out drops the edits, the next user is not asked about them");
+{
+    const w = await bootSettings(false);
+    editSettings(w);
+    const loads = w.__settingsLoads;
+
+    // the session ends without a reload, and the next one starts on the
+    // Dashboard, as upstream's showPageLogin()/showPageMain() leave the tabs
+    w.showPageLogin();
+    w.$(".nav-tabs li").removeClass("active");
+    w.$(".tab-pane").removeClass("active");
+    w.$("#mainPanelTabListDashboard").addClass("active");
+    w.$("#mainPanelTabPaneDashboard").addClass("active");
+
+    w.$("#mainPanelTabListSettings").children("a")[0].click();
+    check("opening Settings does not ask", w.prompts.length, 0);
+    check("the settings are loaded", w.__settingsLoads, loads + 1);
+    deliver(w);
+    check("the previous session's edits are gone", settingsEdits(w), "server.example");
+}
+
+// ------------------------------------------------- router and ux view guards
+
+// Seeds for the section below. The shared stubs ignore checkDisplay, and the
+// :visible shim only sees inline styles, so an inactive Bootstrap tab pane
+// (hidden by a stylesheet rule) would still count as on screen. These put
+// back upstream's early returns and the pane rule, for these tests only.
+function guardSeed(window) {
+    window.eval(`
+        jQuery.expr.pseudos.visible = function (elem) {
+            for (var e = elem; e && e.style; e = e.parentElement) {
+                if (e.style.display === "none") return false;
+                if (e.classList && e.classList.contains("tab-pane") && !e.classList.contains("active")) return false;
+            }
+            return true;
+        };
+
+        // as upstream dhcp.js: the Scopes tab's onclick asks with
+        // checkDisplay, which is a no-op while a scope is open
+        function refreshDhcpScopes(checkDisplay) {
+            if (checkDisplay && ($("#divDhcpEditScope").css("display") != "none"))
+                return;
+
+            $("#divDhcpViewScopes").hide();
+            $("#divDhcpEditScope").hide();
+
+            var request = { deliver: function () { request.success(); } };
+            request.success = function () { $("#divDhcpViewScopes").show(); };
+            HTTPRequest(request);
+        }
+
+        function showEditDhcpScope(scopeName) {
+            $("#divDhcpViewScopes").hide();
+            $("#txtDhcpScopeName").attr("data-name", scopeName);
+            $("#divDhcpEditScope").show();
+        }
+    ` + upstreamFunction("zone.js", "refreshZones"));
+}
+
+function guardClusterSeed(window) {
+    clusterSeed(window);
+    guardSeed(window);
+}
+
+function showTab(window, id) {
+    window.$("#" + id).children("a").first().tab("show");
+}
+
+console.log("\nA node removed while Zones is not on screen");
+{
+    const w = await bootReady(undefined, guardClusterSeed);
+    w.updateAllClusterNodeDropDowns();
+    startRouter(w);
+    w.refreshAdminTab = function () {};
+
+    showTab(w, "mainPanelTabListZones");
+    w.$("#optZonesClusterNode").val("ns0.c.example");
+    w.__pending.length = 0;
+    w.showEditZone("zone.com", 1, "", "");
+    deliver(w);
+    check("the zone is open on ns0", url(w), "/?t=zones&zone=zone.com&node=ns0.c.example");
+
+    showTab(w, "mainPanelTabListAdmin");
+    w.sessionData.info.clusterNodes.shift();   // ns0 is removed on the Cluster page
+    w.updateAllClusterNodeDropDowns();
+    check("zone operations now read the fallback node", w.$("#optZonesClusterNode").val(), "ns2.c.example");
+    check("the editor of ns0's copy is taken down", w.$("#divEditZone").css("display"), "none");
+    check("and the zone list is reloaded from the fallback node",
+        w.__pending.length === 1 && /^api\/zones\/list\?.*&node=ns2\.c\.example$/.test(w.__pending[0].url), true);
+    check("without moving the URL off Administration", /^\/\?t=admin\./.test(url(w)), true);
+
+    showTab(w, "mainPanelTabListZones");
+    check("back on Zones, ns0's records are not up to be edited", w.$("#divEditZone").css("display"), "none");
+}
+
+console.log("\nClicking the tab that is already open keeps the view in the URL");
+{
+    const w = await bootReady(undefined, guardSeed);
+    startRouter(w);
+
+    showTab(w, "mainPanelTabListZones");
+    w.__pending.length = 0;
+
+    // on the list, the same click is a real reload, and still recorded
+    w.$("#txtZonesFilterName").val("abc");
+    w.refreshZones(true);
+    check("the list reloads", w.__pending.length === 1 && /^api\/zones\/list\?/.test(w.__pending[0].url), true);
+    check("and the URL follows it", url(w), "/?t=zones&fn=abc");
+    w.__pending.length = 0;   // a real upstream request: nothing to deliver
+    w.$("#txtZonesFilterName").val("");
+    w.$("#divViewZonesLoader").hide();
+    w.$("#divViewZones").show();
+
+    w.showEditZone("example.com", 1, "", "");
+    deliver(w);
+    check("in the zone", url(w), "/?t=zones&zone=example.com");
+
+    w.refreshZones(true);   // the Zones tab's own onclick
+    check("upstream loads nothing", w.__pending.length, 0);
+    check("the editor stays up", w.$("#divEditZone").css("display"), "block");
+    check("and the URL keeps the zone", url(w), "/?t=zones&zone=example.com");
+
+    // the same click while another zone is loading, both panes hidden
+    w.showEditZone("other.com", 1, "", "");
+    w.refreshZones(true);
+    deliver(w);
+    check("the zone that lands is the one recorded", url(w), "/?t=zones&zone=other.com");
+
+    showTab(w, "mainPanelTabListDhcp");
+    showTab(w, "dhcpTabListScopes");
+    w.showEditDhcpScope("s1");
+    check("in the scope", url(w), "/?t=dhcp.scopes&scope=s1");
+
+    w.refreshDhcpScopes(true);   // the Scopes sub-tab's own onclick
+    check("the scope stays up", w.$("#divDhcpEditScope").css("display"), "block");
+    check("and the URL keeps the scope", url(w), "/?t=dhcp.scopes&scope=s1");
+
+    w.refreshDhcpScopes();       // a real reload still lands on the list
+    check("a reload of the scopes is still recorded", url(w), "/?t=dhcp.scopes");
+}
+
+console.log("\nA log file that opens late does not take over another tab");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    showTab(w, "mainPanelTabListLogs");
+    w.viewLog("a.log");
+    check("a log opened on Logs is recorded", url(w), "/?t=logs.view&f=a.log");
+
+    showTab(w, "mainPanelTabListDashboard");
+    w.viewLog("b.log");   // refreshLogFilesList's answer, after the user moved on
+    check("one that opens after leaving Logs is not", url(w), "/?t=dashboard");
+}
+
+console.log("\nDNS Client Back restores the resolver too");
+{
+    const w = await bootReady();
+    startRouter(w);
+    const THIS_SERVER = "This Server {this-server}";
+
+    showTab(w, "mainPanelTabListDnsClient");
+    w.$("#txtDnsClientDomain").val("a.example");
+    w.resolveQuery();
+    check("a query on this server leaves the resolver out", url(w), "/?t=dnsclient&d=a.example");
+
+    showTab(w, "mainPanelTabListDashboard");
+    showTab(w, "mainPanelTabListDnsClient");
+    w.$("#txtDnsClientNameServer").val("1.1.1.1");
+    w.$("#txtDnsClientDomain").val("b.example");
+    w.resolveQuery();
+    check("one on another resolver names it", url(w), "/?t=dnsclient&s=1.1.1.1&d=b.example");
+
+    w.history.back();
+    await tick(50);
+    w.history.back();
+    await tick(50);
+    check("back at the first query", url(w), "/?t=dnsclient&d=a.example");
+    check("which is asked of this server again", w.$("#txtDnsClientNameServer").val(), THIS_SERVER);
+}
+
+// ------------------------------------------- search and zone row, per session
+
+console.log("\nSigning out ends the search, and the next user starts clean");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    typeToSearch(w, "alpha");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "a.example", zoneType: "Primary", record: { name: "alpha.a.example", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    check("user A sees their results", w.$(".global-search-item").length, 1);
+
+    // a second search still on its way when A signs out
+    w.$("#txtGlobalSearch").val("alphabet").trigger("input");
+    await tick(400);
+    const inFlight = w.__pending.shift();
+    check("a search is in flight", inFlight != null, true);
+
+    w.showPageLogin();
+    check("the box is emptied", w.$("#txtGlobalSearch").val(), "");
+    check("the results are closed", w.$("#divGlobalSearchResults").is(":visible"), false);
+
+    inFlight.success(searchResponse([
+        { zone: "a.example", zoneType: "Primary", record: { name: "alphabet.a.example", type: "A", rData: { ipAddress: "10.0.0.2" } } }
+    ]));
+    check("an answer arriving after sign out is dropped", w.$(".global-search-item").length, 0);
+
+    // B signs in without a reload, as a password login does
+    w.sessionData = { token: "t2", username: "bob", info: w.sessionData.info };
+    w.$("#txtGlobalSearch").val("alpha").trigger("focus");
+    check("A's cached answer is not shown to B", w.$(".global-search-item").length, 0);
+    await tick(400);
+    check("B's box asks the server afresh", w.__pending.length, 1);
+}
+
+console.log("\nSigning out while a keystroke waits sends nothing");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    w.$("#txtGlobalSearch").val("secretzone").trigger("input");
+    w.showPageLogin();
+    await tick(400);
+    check("the pending search is cancelled", w.__pending.length, 0);
+}
+
+console.log("\nThe zone row belongs to the signed in user");
+{
+    // the bare key is how the row was kept when it was per browser
+    const w = await bootReady("/", (win) => {
+        win.eval("function showPageMain() {}");
+        win.localStorage.setItem("zoneUsage", JSON.stringify({ "legacy.example": { n: 2, t: 1 } }));
+    });
+    startRouter(w);
+
+    check("the first user to sign in inherits the browser's row",
+        w.UX.zoneUsage().join(","), "legacy.example");
+    check("which is moved, not copied", w.localStorage.getItem("zoneUsage"), null);
+
+    const visit = (zone) => {
+        w.showEditZone(zone, 1, "", "");
+        deliver(w);
+        w.refreshZones(false, 1);
+        deliver(w);
+    };
+
+    visit("admin.example");
+    check("admin's row", w.UX.zoneUsage().sort().join(","), "admin.example,legacy.example");
+
+    // sign out from inside a zone, so the zone is still "in view"
+    w.showEditZone("admin.example", 1, "", "");
+    deliver(w);
+    w.showPageLogin();
+    check("the row is emptied on sign out", w.$(".zone-chip").length, 0);
+
+    w.sessionData = null;
+    check("nobody signed in, no row", w.UX.zoneUsage().length, 0);
+
+    w.sessionData = { token: "t2", username: "bob", info: { permissions: {} } };
+    ["Dashboard", "Zones"].forEach((s) => w.sessionData.info.permissions[s] = { canView: true });
+    w.showPageMain();
+    check("bob does not see admin's zones", w.$(".zone-chip").length, 0);
+    check("nor inherit the browser's row a second time", w.UX.zoneUsage().length, 0);
+
+    visit("admin.example");
+    visit("bob.example");
+    check("bob's visits are his own", w.UX.zoneUsage().sort().join(","), "admin.example,bob.example");
+    check("counted from his first visit",
+        JSON.parse(w.localStorage.getItem("zoneUsage:bob"))["admin.example"].n, 1);
+
+    w.showPageLogin();
+    w.sessionData = { token: "t3", username: "admin", info: w.sessionData.info };
+    w.showPageMain();
+    check("admin gets their own row back on signing in",
+        w.$("#divFrequentZones .zone-chip-open").map(function () { return w.$(this).attr("data-zone"); }).get().sort().join(","),
+        "admin.example,legacy.example");
+}
+
+console.log("\nThe zone row follows a user who is renamed while signed in");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    w.showEditZone("alice.example", 1, "", "");
+    deliver(w);
+    w.refreshZones(false, 1);
+    deliver(w);
+    check("admin's row", w.UX.zoneUsage().join(","), "alice.example");
+
+    // as upstream's saveUserDetails() does when an admin renames themselves
+    w.sessionData.username = "admin2";
+    check("the row is still there under the new name", w.UX.zoneUsage().join(","), "alice.example");
+    check("kept under the new name", w.localStorage.getItem("zoneUsage:admin2") != null, true);
+    check("and gone from the old one", w.localStorage.getItem("zoneUsage:admin"), null);
+
+    // someone later given the old name signs in on this browser
+    w.showPageLogin();
+    w.sessionData = { token: "t2", username: "admin", info: w.sessionData.info };
+    check("the old name's next holder starts empty", w.UX.zoneUsage().length, 0);
+    check("and admin2's row is untouched", w.localStorage.getItem("zoneUsage:admin2") != null, true);
+}
+
+console.log("\nA rename followed by signing out keeps the row for the new name");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    w.showEditZone("alice.example", 1, "", "");
+    deliver(w);
+    w.refreshZones(false, 1);
+    deliver(w);
+    check("admin's row is stored", w.localStorage.getItem("zoneUsage:admin") != null, true);
+
+    // upstream's saveUserDetails(): the name changes, then the modal closes
+    w.$("#modalUserDetails").modal("show");
+    w.sessionData.username = "admin2";
+    w.$("#modalUserDetails").modal("hide");
+    check("the row moves as the modal closes", w.localStorage.getItem("zoneUsage:admin2") != null, true);
+    check("leaving nothing under the old name", w.localStorage.getItem("zoneUsage:admin"), null);
+
+    // upstream's logout() drops sessionData before showPageLogin()
+    const info = w.sessionData.info;
+    w.sessionData = null;
+    w.showPageLogin();
+    w.sessionData = { token: "t2", username: "admin2", info: info };
+    check("signing in under the new name finds the row", w.UX.zoneUsage().join(","), "alice.example");
+}
+
+console.log("\nPasswords in record data are never shown");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    typeToSearch(w, "fwd");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "fwd.example", zoneType: "Forwarder", record: { name: "fwd.example", type: "FWD", rData: {
+            protocol: "Udp", forwarder: "192.0.2.53", proxyType: "Socks5", proxyAddress: "proxy.example",
+            proxyPort: 1080, proxyUsername: "proxyuser", proxyPassword: "hunter2" } } }
+    ]));
+    const meta = w.$(".global-search-meta").text();
+    check("the forwarder is shown", meta.indexOf("192.0.2.53") > -1, true);
+    check("the proxy password is not", meta.indexOf("hunter2"), -1);
+
+    // the zone filter must not find a record by it either: that would be an
+    // oracle for a value upstream's own table masks
+    w.__zoneRecords = [
+        { name: "zone.com", type: "FWD", ttl: 3600, rData: { forwarder: "192.0.2.53", proxyUsername: "proxyuser", proxyPassword: "hunter2" }, comments: "" }
+    ];
+    w.showEditZone("zone.com", 1, "", "");
+    deliver(w);
+    w.$("#txtEditZoneFilterName").val("hunter2").trigger("input");
+    await tick(300);
+    check("the zone filter does not match on it", shownRecords(w).length, 0);
+}
+
+console.log("\nA cleared or dismissed search stays closed");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    w.$("#txtGlobalSearch").val("api").trigger("input");
+    w.$("#lnkGlobalSearchClear")[0].click();
+    await tick(400);
+    check("clearing during the debounce sends nothing", w.__pending.length, 0);
+    w.__pending.length = 0;
+
+    w.$("#txtGlobalSearch").val("api").trigger("input");
+    await tick(400);
+    const escaped = w.__pending.pop();
+    w.__pending.length = 0;
+    pressIn(w, "#txtGlobalSearch", { which: 27 });
+    escaped.success(searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "api.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    check("an answer after Escape does not reopen the results",
+        w.$("#divGlobalSearchResults").is(":visible"), false);
+
+    w.$("#txtGlobalSearch").val("apis").trigger("input");
+    await tick(400);
+    const clickedAway = w.__pending.pop();
+    w.__pending.length = 0;
+    w.$("body").trigger(w.jQuery.Event("mousedown", { target: w.document.body }));
+    clickedAway.success(searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "apis.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    check("nor does one after clicking elsewhere",
+        w.$("#divGlobalSearchResults").is(":visible"), false);
+
+    w.$("#txtGlobalSearch").val("apis").trigger("input");
+    pressIn(w, "#txtGlobalSearch", { which: 27 });
+    await tick(400);
+    check("Escape during the debounce sends nothing", w.__pending.length, 0);
+}
+
+console.log("\nEnter never opens a result for older text");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    typeToSearch(w, "api");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "api.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    const before = url(w);
+
+    // another keystroke, and Enter before its debounce has run
+    w.$("#txtGlobalSearch").val("apx").trigger("input");
+    pressIn(w, "#txtGlobalSearch", { which: 13 });
+    check("the old first result is not opened", url(w), before);
+    check("the box keeps its text", w.$("#txtGlobalSearch").val(), "apx");
+    check("the current text is searched for at once",
+        w.__pending.length === 1 && /[?&]q=apx&/.test(w.__pending[0].url), true);
+
+    await tick(400);
+    check("and not a second time when the debounce would have fired", w.__pending.length, 1);
+
+    respond(w, searchResponse([
+        { zone: "apx.example", zoneType: "Primary", record: { name: "www.apx.example", type: "A", rData: { ipAddress: "10.0.0.2" } } }
+    ]));
+    pressIn(w, "#txtGlobalSearch", { which: 13 });
+    deliver(w);
+    check("Enter on the fresh results opens them", url(w), "/?t=zones&zone=apx.example&fn=%3Dwww&ft=A");
+}
+
+console.log("\nResults are tied to the node they were asked of");
+{
+    const w = await bootCluster();
+    const node = w.$("#optZonesClusterNode").val();
+    const other = w.$("#optZonesClusterNode option").filter(function () { return this.value !== node && this.value !== "cluster"; }).first().val();
+    check("two nodes to choose from", (node != null) && (other != null) && (node !== other), true);
+
+    typeToSearch(w, "api");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "api.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    pressIn(w, "#txtGlobalSearch", { which: 27 });
+
+    w.$("#optZonesClusterNode").val(other);
+    w.$("#txtGlobalSearch").trigger("focus");
+    check("focusing the box does not show the old node's results", w.$(".global-search-item").length, 0);
+    await tick(400);
+    const fresh = w.__pending.filter((r) => /records\/search/.test(r.url || ""));
+    check("it asks the node now selected",
+        fresh.length === 1 && fresh[0].url.endsWith("&node=" + encodeURIComponent(other)), true);
+    w.__pending.length = 0;
+
+    // and an answer asked of one node, landing after the switch, is dropped
+    w.$("#txtGlobalSearch").val("apis").trigger("input");
+    await tick(400);
+    const late = w.__pending.filter((r) => /records\/search/.test(r.url || ""))[0];
+    w.__pending.length = 0;
+    w.$("#optZonesClusterNode").val(node);
+    late.success(searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "apis.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    check("another node's late answer is not drawn", w.$(".global-search-item").length, 0);
+}
+
+console.log("\nHighlighting works on the text, not on its html");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    typeToSearch(w, "amp");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "<script>amp</script>.example.com", type: "TXT", rData: { text: "a&b amp" } } }
+    ]));
+    check("an ampersand is not split by a match on \"amp\"",
+        w.$(".global-search-meta").text().indexOf("a&b amp") === 0, true);
+    check("the match is still highlighted",
+        w.$(".global-search-meta .global-search-hit").first().text(), "amp");
+    check("record data stays text", w.$("#divGlobalSearchResults script").length, 0);
+    check("shown as written", w.$(".global-search-item .global-search-name").text(), "<script>amp</script>.example.com");
+
+    // a query that is all wildcards highlights nothing and must still encode
+    w.$("#txtGlobalSearch").val("*?").trigger("input");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "<img src=x onerror=alert(1)>.example.com", type: "A", rData: { ipAddress: "<b>10.0.0.1</b>" } } }
+    ]));
+    check("with nothing to highlight it is still encoded",
+        w.$("#divGlobalSearchResults img").length + w.$("#divGlobalSearchResults b").length, 0);
+    check("and still readable", w.$(".global-search-meta").text().indexOf("<b>10.0.0.1</b>") === 0, true);
+}
+
+// ------------------------------------------------- global search: truncation
+
+console.log("\nThe record count's \"+\" follows the record list, not the zone list");
+{
+    const record = { zone: "example.com", zoneType: "Primary", record: { name: "api.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } };
+    const zone = { name: "api.example", type: "Primary", disabled: false };
+
+    const recordsHeader = async (response) => {
+        const w = await bootReady();
+        startRouter(w);
+        typeToSearch(w, "api");
+        await tick(400);
+        respond(w, { response: response });
+        return w.$(".global-search-group").last().text();
+    };
+
+    // the regression: a full zones list put a "+" on a complete record list
+    check("a full zones list leaves the record count alone",
+        await recordsHeader({ truncated: true, zonesTruncated: true, recordsTruncated: false, zones: [zone], results: [record] }),
+        "Records (1)");
+    check("more records than shown gets the \"+\"",
+        await recordsHeader({ truncated: true, zonesTruncated: false, recordsTruncated: true, zones: [], results: [record] }),
+        "Records (1+)");
+    // a cluster node on an older build answers without the per-list flags
+    check("a server without recordsTruncated falls back to truncated",
+        await recordsHeader({ truncated: true, zones: [], results: [record] }),
+        "Records (1+)");
+}
+
+console.log("\nA search the server stopped for time says so, rather than claiming a cap or no match");
+{
+    const record = (i) => ({ zone: "example.com", zoneType: "Primary", record: { name: "api" + i + ".example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } });
+    const records = (n) => Array.from({ length: n }, (_, i) => record(i));
+
+    const statusOf = async (response) => {
+        const w = await bootReady();
+        startRouter(w);
+        typeToSearch(w, "api");
+        await tick(400);
+        respond(w, { response: response });
+        return w.$("#divGlobalSearchResults .global-search-status").last().text();
+    };
+
+    const stopped = { truncated: true, zonesTruncated: false, recordsTruncated: true, zonesSearched: 120, totalZones: 900 };
+
+    check("stopped with nothing found is not \"no match\"",
+        await statusOf(Object.assign({ zones: [], results: [] }, stopped)),
+        "Nothing matched “api” in the 120 of 900 zones searched before the search ran out of time.");
+    check("stopped with a few found does not claim the first 50",
+        await statusOf(Object.assign({ zones: [], results: records(3) }, stopped)),
+        "The search ran out of time after 120 of 900 zones. The rest may hold more matches.");
+    check("stopped in the zone list, before any zone's records were read",
+        await statusOf({ truncated: true, zonesTruncated: true, recordsTruncated: true, zonesSearched: 0, totalZones: 0, zones: [], results: [] }),
+        "Nothing matched “api” before the search ran out of time. Not every zone was searched.");
+    check("a full list is still the first 50",
+        await statusOf({ truncated: true, zonesTruncated: false, recordsTruncated: true, zonesSearched: 3, totalZones: 900, zones: [], results: records(50) }),
+        "Showing the first 50 matches. Narrow the search to see the rest.");
+    check("a finished search with nothing found is still \"no match\"",
+        await statusOf({ truncated: false, zonesTruncated: false, recordsTruncated: false, zonesSearched: 900, totalZones: 900, zones: [], results: [] }),
+        "No zones or records matched “api”.");
 }
 
 // ------------------------------------------------------------------- result

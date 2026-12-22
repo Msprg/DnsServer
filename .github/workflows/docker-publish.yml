@@ -32,9 +32,9 @@ on:
   workflow_dispatch:
     inputs:
       technitium_library_ref:
-        description: "TechnitiumLibrary git ref to build against"
+        description: "TechnitiumLibrary git ref to build against (empty = the pinned TECHNITIUM_LIBRARY_REF)"
         required: false
-        default: "master"
+        default: ""
       push_image:
         description: "Push the image to ghcr.io"
         type: boolean
@@ -47,6 +47,16 @@ env:
   DOTNET_VERSION: "10.0.x"
   # the image is portable, so only the base image needs to differ per platform
   PLATFORMS: linux/amd64,linux/arm64
+  # TechnitiumLibrary commit to build against, pinned so an image can be rebuilt
+  # exactly and "latest" never picks up library changes nobody reviewed. It is
+  # the newest library commit before upstream/master at the last upstream merge
+  # (9c161760, 2026-12-05, v15.6.2 plus doc-only commits): 68f00862, 2026-11-23.
+  # Its code is identical to 4a5a530a, the library's "assembly version updated
+  # for release" commit that v15.6.2 shipped with on 2026-10-17; only
+  # SECURITY.md changed since. The next library commit, e977ca5c, came 11
+  # minutes after 9c161760. Bump this with every upstream merge, as described
+  # in FORK.md under "Syncing with upstream".
+  TECHNITIUM_LIBRARY_REF: 68f008623f255ba6e13c1afef9fe89f655b0fafa
 
 jobs:
   build:
@@ -68,7 +78,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: TechnitiumSoftware/TechnitiumLibrary
-          ref: ${{ github.event.inputs.technitium_library_ref || 'master' }}
+          ref: ${{ github.event.inputs.technitium_library_ref || env.TECHNITIUM_LIBRARY_REF }}
           path: TechnitiumLibrary
 
       # Catches a fork change that broke a hook into upstream code. Runs before
@@ -108,6 +118,35 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+
+      # A single platform image loaded into the runner's docker, so the zone
+      # transfer test below can run it before anything is pushed. It shares the
+      # builder with the multi-arch build, which reuses these amd64 layers. It
+      # only reads the GHA cache: the final build writes it, and two writes to
+      # one cache scope would overwrite each other.
+      - name: Build test image (linux/amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: DnsServer
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: dns-server:ci-test
+          cache-from: type=gha
+
+      - name: Install dig
+        run: |
+          command -v dig || {
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends bind9-dnsutils \
+              || sudo apt-get install -y -q --no-install-recommends dnsutils
+          }
+
+      # Two containers on a private bridge network, driven through the HTTP API
+      # and checked with dig from the runner. Runs on pull requests too.
+      - name: Zone transfer regression test
+        timeout-minutes: 15
+        run: python3 -u DnsServer/tools/test-root-zone-sync.py dns-server:ci-test
 
       - name: Sign in to ghcr.io
         # skipped for pull requests from forks, which have no package write token

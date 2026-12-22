@@ -144,6 +144,26 @@ Conflicts should be rare and confined to the table above. After merging:
    That file lists every asset by hand instead of globbing, so an undeclared
    asset builds fine and then 404s at runtime. `tools/check-fork.py` checks
    this.
+6. Bump `TECHNITIUM_LIBRARY_REF` in `.github/workflows/docker-publish.yml` to
+   the TechnitiumLibrary commit the merged upstream was built with. CI builds
+   against that pinned commit, not the library's `master`, so an image can be
+   rebuilt exactly and nothing unreviewed slips in. Take the newest library
+   commit made before upstream's newest commit (the two repositories are
+   committed together on release day):
+
+   ```bash
+   git clone --filter=blob:none --no-checkout \
+       https://github.com/TechnitiumSoftware/TechnitiumLibrary.git tl
+   git -C tl log -1 --format='%H %cI %s' \
+       --before="$(git log -1 --format=%cI upstream/master)" origin/master
+   ```
+
+   Sanity check the pick: around a release the library has an "assembly
+   version updated for release" commit a little before DnsServer's own, and
+   `git -C tl diff --stat <that commit> <your pick>` should show nothing but
+   docs. Update the comment above the variable with the dates. A manual run
+   of the workflow can still build against another ref through its
+   `technitium_library_ref` input.
 
 ### Web console regression tests
 
@@ -169,7 +189,9 @@ node tools/test-webapp.js
 node tools/test-webapp-real.js   # the cluster node switch, through upstream's real scripts
 ```
 
-Both this and the check below run in CI before the image is built.
+Both this and the check below run in CI before the image is built, and the
+zone transfer test (`tools/test-root-zone-sync.py`, see below) runs against a
+single-arch test image before the multi-arch image is pushed.
 
 ### Automated post-merge check
 
@@ -204,7 +226,9 @@ changes arrive by IXFR, which carries only the change itself.
 
 `tools/test-root-zone-sync.py <image>` checks it on a two-node Docker setup
 (custom root Primary, `.` Forwarder through a Catalog, and a normal zone, over
-AXFR, IXFR and Resync). Upstream's build fails 7 of the 26 checks in those
+AXFR, IXFR and Resync). CI runs it on every build, pull requests included,
+against a linux/amd64 image loaded into the runner's docker, and pushes nothing
+if a check fails. Upstream's build fails 7 of the 26 checks in those
 sections, the fixed build passes all of them. When the fix went in, two more checks were run by
 hand. The real IANA root zone was transferred into both builds with ZONEMD
 validation on, and the resulting 27,939-record AXFR was byte-identical with

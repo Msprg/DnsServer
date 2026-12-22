@@ -1161,6 +1161,221 @@ console.log("\nBack and forward");
     // jsdom applies history changes asynchronously
 }
 
+// ------------------------------------------------ unsaved settings guard
+
+// A Settings load that goes through HTTPRequest the way upstream's does, so
+// that it is only drawn on deliver(), and that counts the loads asked for.
+function settingsSeed(window) {
+    window.eval(`
+        window.__settingsLoads = 0;
+
+        function refreshDnsSettings() {
+            window.__settingsLoads++;
+
+            // as upstream: the form is hidden until the answer is drawn
+            $("#divDnsSettings").hide();
+            $("#divDnsSettingsLoader").show();
+
+            var request = {};
+            request.deliver = function () { request.success(); };
+            request.success = function () {
+                loadDnsSettings({});
+                $("#divDnsSettingsLoader").hide();
+                $("#divDnsSettings").show();
+            };
+            request.error = function () {
+                $("#divDnsSettingsLoader").hide();
+                $("#divDnsSettings").show();
+            };
+
+            HTTPRequest(request);
+        }
+
+        // as upstream: a load overwrites whatever the form holds
+        function loadDnsSettings() {
+            $("#txtDnsServerDomain").val("server.example");
+        }
+    `);
+}
+
+function clusterSettingsSeed(window) {
+    clusterSeed(window);
+    settingsSeed(window);
+}
+
+// jsdom does not compile inline handlers, so put back the two upstream's
+// index.html gives Settings, as handler properties, which it does run
+function settingsInlineHandlers(window) {
+    window.$("#mainPanelTabListSettings").children("a")[0].onclick = function () { window.refreshDnsSettings(); };
+    window.$("#optSettingsClusterNode")[0].onchange = function () { window.refreshDnsSettings(); };
+}
+
+async function bootSettings(cluster) {
+    const w = await bootReady("/", cluster ? clusterSettingsSeed : settingsSeed);
+    if (cluster)
+        w.updateAllClusterNodeDropDowns();
+    settingsInlineHandlers(w);
+    startRouter(w);
+
+    w.prompts = [];
+    w.answer = false;
+    w.confirm = function (text) { w.prompts.push(text); return w.answer; };
+
+    w.$("#mainPanelTabListSettings").children("a")[0].click();
+    deliver(w);
+    await tick(5);   // the router re-reads the view after a load
+    return w;
+}
+
+function editSettings(window) {
+    window.$("#txtDnsServerDomain").val("edited.example").trigger("input");
+}
+
+const settingsEdits = (window) => window.$("#txtDnsServerDomain").val();
+
+console.log("\nUnsaved Settings: Back to another sub tab keeps the edits");
+{
+    const w = await bootSettings(false);
+    const general = url(w);
+    w.$("#settingsTabListRecursion").children("a")[0].click();
+    check("on a settings sub tab", url(w), "/?t=settings.recursion");
+
+    editSettings(w);
+    const loads = w.__settingsLoads;
+    w.history.back();
+    await tick(50);
+    deliver(w);
+    check("back to the first sub tab", url(w), general);
+    check("which is on screen", w.$("#settingsTabListGeneral").hasClass("active"), true);
+    check("without loading the settings again", w.__settingsLoads, loads);
+    check("or asking", w.prompts.length, 0);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+
+    w.$("#mainPanelTabListDashboard").children("a")[0].click();
+    check("and leaving the tab still asks about them", w.prompts.length, 1);
+    check("and stays when told not to leave", w.$("#mainPanelTabListSettings").hasClass("active"), true);
+}
+
+console.log("\nUnsaved Settings: Back to another sub tab on another node asks first");
+{
+    const w = await bootSettings(true);
+    const first = w.$("#optSettingsClusterNode").val();
+    const second = first === "ns1.c.example" ? "ns0.c.example" : "ns1.c.example";
+
+    w.$("#settingsTabListRecursion").children("a")[0].click();
+    w.$("#optSettingsClusterNode").val(second).trigger("change");
+    deliver(w);
+    await tick(5);
+    const there = url(w);
+    check("the node is in the URL", there, "/?t=settings.recursion&node=" + second);
+
+    editSettings(w);
+    const loads = w.__settingsLoads;
+    w.history.back();
+    await tick(50);
+    await tick(50);   // and the hop that undoes it
+    check("asks once", w.prompts.length, 1);
+    check("declined: the address bar is where it was", url(w), there);
+    check("as is the router", w.Router.current().t + "@" + w.Router.current().node, "settings.recursion@" + second);
+    check("and the node", w.$("#optSettingsClusterNode").val(), second);
+    check("and the sub tab", w.$("#settingsTabListRecursion").hasClass("active"), true);
+    check("nothing is loaded", w.__settingsLoads, loads);
+    deliver(w);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+
+    w.answer = true;
+    w.history.back();
+    await tick(50);
+    check("accepted: back it goes", url(w), "/?t=settings.general&node=" + first);
+    check("to the node it was on", w.$("#optSettingsClusterNode").val(), first);
+    check("whose settings are loaded", w.__settingsLoads, loads + 1);
+    check("asking only the once", w.prompts.length, 2);
+}
+
+console.log("\nUnsaved Settings: Back to another tab, declined, stays");
+{
+    const w = await bootSettings(false);
+    let dashboards = 0;
+    w.refreshDashboard = function () { dashboards++; };
+
+    const there = url(w);
+    const position = w.history.state.i;
+    editSettings(w);
+    w.history.back();
+    await tick(50);
+    await tick(50);
+    check("asks", w.prompts.length, 1);
+    check("declined: still on Settings", w.$("#mainPanelTabListSettings").hasClass("active"), true);
+    check("the address bar says so", url(w), there);
+    check("as does the router", w.Router.current().t, "settings.general");
+    check("at the same history entry", w.history.state.i, position);
+    check("the dashboard is not loaded behind it", dashboards, 0);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+
+    w.answer = true;
+    w.history.back();
+    await tick(50);
+    check("accepted: back to the dashboard", url(w), "/?t=dashboard");
+    check("which is loaded", dashboards, 1);
+    check("which is on screen", w.$("#mainPanelTabListDashboard").hasClass("active"), true);
+}
+
+console.log("\nUnsaved Settings: clicking the Settings tab again asks before reloading");
+{
+    const w = await bootSettings(false);
+    editSettings(w);
+    const loads = w.__settingsLoads;
+
+    w.$("#mainPanelTabListSettings").children("a")[0].click();
+    check("asks", w.prompts.length, 1);
+    check("declined: nothing is loaded", w.__settingsLoads, loads);
+    deliver(w);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+
+    w.$("#mainPanelTabListDashboard").children("a")[0].click();
+    check("and are still guarded", w.prompts.length, 2);
+
+    w.answer = true;
+    w.$("#mainPanelTabListSettings").children("a")[0].click();
+    check("accepted: the settings are loaded again", w.__settingsLoads, loads + 1);
+    deliver(w);
+    w.$("#mainPanelTabListDashboard").children("a")[0].click();
+    check("with nothing left to ask about", w.prompts.length, 3);
+}
+
+console.log("\nUnsaved Settings: changing node asks before loading another node's settings");
+{
+    const w = await bootSettings(true);
+    const first = w.$("#optSettingsClusterNode").val();
+    const second = first === "ns1.c.example" ? "ns0.c.example" : "ns1.c.example";
+    const there = url(w);
+    editSettings(w);
+    const loads = w.__settingsLoads;
+
+    w.$("#optSettingsClusterNode").val(second).trigger("change");
+    check("asks", w.prompts.length, 1);
+    check("declined: the selector goes back", w.$("#optSettingsClusterNode").val(), first);
+    check("nothing is loaded", w.__settingsLoads, loads);
+    check("the URL keeps the node", url(w), there);
+    deliver(w);
+    check("the edits are still there", settingsEdits(w), "edited.example");
+}
+
+console.log("\nUnsaved Settings: changing node is not an edit");
+{
+    const w = await bootSettings(true);
+    const first = w.$("#optSettingsClusterNode").val();
+    const second = first === "ns1.c.example" ? "ns0.c.example" : "ns1.c.example";
+
+    w.$("#optSettingsClusterNode").val(second).trigger("change");
+    check("loads the node's settings", w.__pending.length, 1);
+    w.__pending.shift().error();   // the node does not answer
+
+    w.$("#mainPanelTabListDashboard").children("a")[0].click();
+    check("leaving afterwards does not ask", w.prompts.length, 0);
+    check("and leaves", w.$("#mainPanelTabListDashboard").hasClass("active"), true);
+}
+
 // ------------------------------------------------------------------- result
 
 }

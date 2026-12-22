@@ -1394,10 +1394,44 @@ var UX = (function () {
 
     // ------------------------------------------------ unsaved settings guard
 
+    var settingsNode = null; //node the settings on screen were loaded from
+
+    //true when there is nothing unsaved, or the user agreed to discard it
+    function confirmDiscardSettings(question) {
+        if (!settingsDirty)
+            return true;
+
+        if (!window.confirm("You have unsaved changes in Settings. " + (question == null ? "Discard them?" : question)))
+            return false;
+
+        settingsDirty = false;
+        return true;
+    }
+
     function initSettingsGuard() {
-        $("#mainPanelTabPaneSettings").on("input change", "input, select, textarea", function () {
+        //the node selector picks which settings to show, it is not one of them
+        $("#mainPanelTabPaneSettings").on("input change", "input, select:not(.cluster-node-dropdown), textarea", function () {
             settingsDirty = true;
         });
+
+        //Upstream reloads the settings from two inline handlers that no tab
+        //event announces: the Settings tab's onclick, which also fires while
+        //the tab is already up, and the node selector's onchange.
+        var originalRefreshDnsSettings = window.refreshDnsSettings;
+
+        if (typeof originalRefreshDnsSettings === "function") {
+            window.refreshDnsSettings = function () {
+                if (!confirmDiscardSettings()) {
+                    //the selector has already moved; the settings have not
+                    if (settingsNode != null)
+                        $("#optSettingsClusterNode").val(settingsNode);
+
+                    return undefined;
+                }
+
+                return originalRefreshDnsSettings.apply(this, arguments);
+            };
+        }
 
         //a fresh load of the settings, including the reload that follows a
         //successful save, means there is nothing pending any more
@@ -1407,6 +1441,7 @@ var UX = (function () {
             window.loadDnsSettings = function () {
                 var result = originalLoadDnsSettings.apply(this, arguments);
                 settingsDirty = false;
+                settingsNode = $("#optSettingsClusterNode").val();
 
                 //Upstream points the selector at the node that answered, and
                 //then switches sub tab for the cluster or node layout, both
@@ -1434,9 +1469,7 @@ var UX = (function () {
             if ((targetId == null) || (targetId.indexOf("mainPanelTabList") !== 0) || (targetId === "mainPanelTabListSettings"))
                 return;
 
-            if (window.confirm("You have unsaved changes in Settings. Leave the tab and discard them?"))
-                settingsDirty = false;
-            else
+            if (!confirmDiscardSettings("Leave the tab and discard them?"))
                 e.preventDefault();
         });
 
@@ -1584,6 +1617,11 @@ var UX = (function () {
         init: init,
         copyText: copyText,
         openZone: openZone,
+
+        //asked by the router before back/forward moves Settings to another node
+        confirmDiscardSettings: function () {
+            return confirmDiscardSettings();
+        },
 
         //exposed for the regression tests and for anyone wanting to reset the row
         zoneUsage: function () {

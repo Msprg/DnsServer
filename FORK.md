@@ -108,11 +108,15 @@ Conflicts should be rare and confined to the table above. After merging:
    signatures: `showEditZone`, `showEditZonePage`, `refreshZones`,
    `refreshCachedZonesList`, `refreshAllowedZonesList`, `refreshBlockedZonesList`,
    `resolveQuery`, `viewLog`, `queryLogs`, `showEditDhcpScope`,
-   `refreshDhcpScopes`, `loadDnsSettings`, `showPageLogin`,
+   `refreshDhcpScopes`, `refreshDnsSettings`, `loadDnsSettings`, `showPageLogin`,
    `updateAllClusterNodeDropDowns`, `showQueryLogs`, `showAbout`,
    `showAddRecordModal`, `showEditRecordModal`, `addRecord`, `updateRecord`.
    The fork also calls `refreshDashboard` and relies on the inline `onchange`
-   of `optLogsClusterNode`.
+   of `optLogsClusterNode`. The unsaved settings guard wraps
+   `refreshDnsSettings()` so that it asks before discarding edits, which
+   covers the two reloads no tab event announces: the Settings tab's inline
+   `onclick` (it fires on the tab that is already up, too) and the inline
+   `onchange` of `optSettingsClusterNode`.
 
    The cluster work depends on three more upstream facts: every zone operation
    reads its node from `optZonesClusterNode` (the editor's own selector is

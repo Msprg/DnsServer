@@ -162,8 +162,10 @@ namespace DnsServerCore
                 bool stopped = false;
                 int zonesSearched = 0;
 
-                //a client that has gone away, such as a search superseded by more
-                //typing, needs no answer: stop scanning for it
+                //a client that has gone away needs no answer: stop scanning for it.
+                //The console never aborts a search superseded by more typing (it
+                //drops the late answer), so this fires on page close or navigation
+                //and for API clients that hang up; superseded searches run on.
                 CancellationToken requestAborted = context.RequestAborted;
                 Stopwatch stopwatch = Stopwatch.StartNew();
 

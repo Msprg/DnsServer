@@ -350,6 +350,11 @@ Not worth the merge surface. Better reported upstream than carried here.
   never show, and the zone filter never matches on, a record field whose name
   contains `password` or `secret` (today that is the FWD record's
   `proxyPassword`, which upstream's table masks too).
+- The header search drops a superseded search's answer but does not abort its
+  request, so the server still runs that scan to the end (at most its 3 second
+  budget). Upstream's `HTTPRequest()` does not hand back the request to abort,
+  and its error handler would raise an alert for an aborted one. The server
+  stops scanning only when the connection closes, such as on page close.
 - The `Docker Publish` workflow is the build of record: there is no .NET SDK and
   no sibling `TechnitiumLibrary` checkout in this working copy, so nothing here
   compiles locally. Push, and let CI tell you.

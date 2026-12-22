@@ -373,7 +373,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             }
 
             if (results.length > 0) {
-                html += "<div class=\"global-search-group\">Records (" + results.length + (response.truncated ? "+" : "") + ")</div>";
+                html += "<div class=\"global-search-group\">Records (" + results.length + ((response.recordsTruncated == null ? response.truncated : response.recordsTruncated) ? "+" : "") + ")</div>";
 
                 for (var j = 0; j < results.length; j++) {
                     var result = results[j];

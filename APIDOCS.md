@@ -4082,6 +4082,8 @@ RESPONSE:
 {
 	"response": {
 		"truncated": false,
+		"zonesTruncated": false,
+		"recordsTruncated": false,
 		"zonesSearched": 3,
 		"totalZones": 3,
 		"zones": [
@@ -4116,7 +4118,7 @@ RESPONSE:
 }
 ```
 
-`truncated` is `true` when `maxResults` was reached and more matches exist. `zonesSearched` is the number of zones actually scanned before the limit was hit, out of `totalZones` that the user is permitted to view.
+`zonesTruncated` is `true` when more zones matched than the `maxResults` returned in `zones`, and `recordsTruncated` is `true` when more records matched than the `maxResults` returned in `results`. A search that runs for more than a few seconds is stopped and returns what it has found so far, with `recordsTruncated` set, and `zonesTruncated` too if the zone names had not all been checked yet. `truncated` is `true` when either of them is. `zonesSearched` is the number of zones actually scanned before the search stopped, out of `totalZones` that the user is permitted to view and that match `zone`. If the search was stopped while applying a `zone` filter, `totalZones` counts only the zones checked by then.
 
 ## DNS Cache API Calls
 

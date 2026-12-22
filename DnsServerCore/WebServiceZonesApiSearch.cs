@@ -34,8 +34,10 @@ using DnsServerCore.Dns.Zones;
 using Microsoft.AspNetCore.Http;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
@@ -46,6 +48,11 @@ namespace DnsServerCore
         partial class WebServiceZonesApi
         {
             #region fork: cross zone record search
+
+            //The console fires a search per pause in typing and any user with Zones:
+            //View may call this, so one request may not scan for long. Past this
+            //the scan stops and returns what it has found, marked truncated.
+            const int SEARCH_TIME_BUDGET_MS = 3000;
 
             public void SearchRecords(HttpContext context)
             {
@@ -130,7 +137,10 @@ namespace DnsServerCore
                         break;
                 }
 
-                IReadOnlyList<AuthZoneInfo> zoneInfoList = _dnsWebService._dnsServer.AuthZoneManager.GetZones(delegate (AuthZoneInfo zoneInfo)
+                //Only the cheap tests run inside GetZones: it holds the zone index
+                //lock, which zone create and delete wait on, so the user supplied
+                //zone filter is applied to the snapshot afterwards.
+                IReadOnlyList<AuthZoneInfo> permittedZones = _dnsWebService._dnsServer.AuthZoneManager.GetZones(delegate (AuthZoneInfo zoneInfo)
                 {
                     if (!_dnsWebService._authManager.IsPermitted(PermissionSection.Zones, zoneInfo.Name, sessionUser, PermissionFlag.View))
                         return false;
@@ -138,44 +148,77 @@ namespace DnsServerCore
                     if (exactZone is not null)
                         return zoneInfo.Name.Equals(exactZone, StringComparison.OrdinalIgnoreCase);
 
-                    if ((zoneRegex is not null) && !zoneRegex.IsMatch(zoneInfo.Name))
-                        return false;
-
                     return true;
                 });
 
                 //zones whose own name matches are reported separately: expanding them
                 //into every record they hold would bury the actual record hits
+                List<AuthZoneInfo> zoneInfoList = new List<AuthZoneInfo>(permittedZones.Count);
                 List<AuthZoneInfo> matchedZones = new List<AuthZoneInfo>();
                 List<KeyValuePair<AuthZoneInfo, DnsResourceRecord>> results = new List<KeyValuePair<AuthZoneInfo, DnsResourceRecord>>();
                 List<DnsResourceRecord> records = new List<DnsResourceRecord>();
-                bool truncated = false;
+                bool zonesTruncated = false;
+                bool recordsTruncated = false;
+                bool stopped = false;
                 int zonesSearched = 0;
+
+                //a client that has gone away, such as a search superseded by more
+                //typing, needs no answer: stop scanning for it
+                CancellationToken requestAborted = context.RequestAborted;
+                Stopwatch stopwatch = Stopwatch.StartNew();
+
+                bool OutOfBudget()
+                {
+                    return requestAborted.IsCancellationRequested || (stopwatch.ElapsedMilliseconds > SEARCH_TIME_BUDGET_MS);
+                }
 
                 try
                 {
+                    foreach (AuthZoneInfo zoneInfo in permittedZones)
+                    {
+                        if (OutOfBudget())
+                        {
+                            stopped = true;
+                            zonesTruncated = matchName;
+                            break;
+                        }
+
+                        if ((zoneRegex is null) || zoneRegex.IsMatch(zoneInfo.Name))
+                            zoneInfoList.Add(zoneInfo);
+                    }
+
+                    //once out of budget OutOfBudget() stays so, and each later loop
+                    //stops at its first check
                     if (matchName)
                     {
                         foreach (AuthZoneInfo zoneInfo in zoneInfoList)
                         {
+                            if (OutOfBudget())
+                            {
+                                stopped = true;
+                                zonesTruncated = true;
+                                break;
+                            }
+
                             if (queryRegex.IsMatch(zoneInfo.Name) || (DnsClient.TryConvertDomainNameToUnicode(zoneInfo.Name, out string zoneNameIdn) && queryRegex.IsMatch(zoneNameIdn)))
                             {
-                                matchedZones.Add(zoneInfo);
-
+                                //truncated only once a match is found that does not fit
                                 if (matchedZones.Count >= maxResults)
                                 {
-                                    truncated = true;
+                                    zonesTruncated = true;
                                     break;
                                 }
+
+                                matchedZones.Add(zoneInfo);
                             }
                         }
                     }
 
                     foreach (AuthZoneInfo zoneInfo in zoneInfoList)
                     {
-                        if (results.Count >= maxResults)
+                        if (OutOfBudget())
                         {
-                            truncated = true;
+                            stopped = true;
                             break;
                         }
 
@@ -185,6 +228,12 @@ namespace DnsServerCore
 
                         foreach (DnsResourceRecord record in records)
                         {
+                            if (OutOfBudget())
+                            {
+                                stopped = true;
+                                break;
+                            }
+
                             if ((filterType != DnsResourceRecordType.Unknown) && (record.Type != filterType))
                                 continue;
 
@@ -204,14 +253,18 @@ namespace DnsServerCore
                             if (!RecordMatches(record, queryRegex, matchName, matchValue))
                                 continue;
 
+                            //truncated only once a match is found that does not fit
                             if (results.Count >= maxResults)
                             {
-                                truncated = true;
+                                recordsTruncated = true;
                                 break;
                             }
 
                             results.Add(new KeyValuePair<AuthZoneInfo, DnsResourceRecord>(zoneInfo, record));
                         }
+
+                        if (recordsTruncated || stopped)
+                            break;
                     }
                 }
                 catch (RegexMatchTimeoutException)
@@ -219,9 +272,15 @@ namespace DnsServerCore
                     throw new DnsWebServiceException("The search expression took too long to evaluate. Use a simpler search term or fewer wildcards.");
                 }
 
+                //records left unscanned may hold more matches
+                if (stopped)
+                    recordsTruncated = true;
+
                 Utf8JsonWriter jsonWriter = context.GetCurrentJsonWriter();
 
-                jsonWriter.WriteBoolean("truncated", truncated);
+                jsonWriter.WriteBoolean("truncated", zonesTruncated || recordsTruncated);
+                jsonWriter.WriteBoolean("zonesTruncated", zonesTruncated);
+                jsonWriter.WriteBoolean("recordsTruncated", recordsTruncated);
                 jsonWriter.WriteNumber("zonesSearched", zonesSearched);
                 jsonWriter.WriteNumber("totalZones", zoneInfoList.Count);
 
@@ -274,7 +333,7 @@ namespace DnsServerCore
                 }
 
                 //not compiled: this regex is built per request and compiled regexes are never reclaimed
-                return new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(5));
+                return new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250)); //upstream's zone list filter uses the same
             }
 
             private static bool RecordMatches(DnsResourceRecord record, Regex queryRegex, bool matchName, bool matchValue)

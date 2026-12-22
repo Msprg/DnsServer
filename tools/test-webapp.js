@@ -515,6 +515,45 @@ console.log("\nA parked route is spent once and never hijacks a plain visit");
         w2.sessionStorage.getItem("routerReturnTo"), null);
 }
 
+console.log("\nA view parked by one user is not restored for another over SSO");
+{
+    // the parked entry a signed in user leaves behind, then the SSO callback
+    async function ssoReturn(parkedBy, signedInAs) {
+        const w = await bootReady("/", (win) => {
+            win.sessionStorage.setItem("routerReturnTo",
+                JSON.stringify({ q: "?t=zones&zone=example.com", at: Date.now(), u: parkedBy }));
+            win.document.cookie = "token=abc123";
+            win.eval("function showPageMain() { window.__routePending = Router.hasPendingRoute(); }");
+            win.eval("sessionData = null;");   // nobody is signed in yet
+        });
+
+        w.eval(`sessionData = { token: "t", username: "${signedInAs}", info: ${PERMISSIONS} };`);
+        w.showPageMain();
+        startRouter(w);
+        deliver(w);
+        return w;
+    }
+
+    const PERMISSIONS = JSON.stringify({ permissions: Object.fromEntries(
+        ["Dashboard", "Zones", "Cache", "Allowed", "Blocked", "Apps", "DnsClient", "Settings", "DhcpServer", "Administration", "Logs"]
+            .map((s) => [s, { canView: true }])) });
+
+    const other = await ssoReturn("alice", "bob");
+    check("dropped before showPageMain() picks its default loads", other.__routePending, false);
+    check("bob lands on the default tab", url(other), "/?t=dashboard");
+
+    const same = await ssoReturn("alice", "alice");
+    check("alice is taken back to her zone", url(same), "/?t=zones&zone=example.com");
+
+    // a link opened before anyone signed in belongs to nobody
+    const link = await ssoReturn(null, "bob");
+    check("a link still opens for whoever signs in", url(link), "/?t=zones&zone=example.com");
+
+    // once that link has been opened by someone, it is their view
+    check("and is theirs from then on",
+        JSON.parse(link.sessionStorage.getItem("routerReturnTo")).u, "bob");
+}
+
 console.log("\nTyping anywhere opens the search box");
 {
     const w = await bootReady();

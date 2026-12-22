@@ -434,6 +434,22 @@ var Router = (function () {
     var RETURN_TO_KEY = "routerReturnTo";
     var RETURN_TO_MAX_AGE = 30 * 60 * 1000;
 
+    //A view carried over the login page belongs to whoever had it open: the
+    //next person to sign in on this page must not land on it. So it travels
+    //with that user's name, and showPageMain() drops it for anyone else. A
+    //view with no owner came from a link, and links open for everyone.
+    var lastUser = null;
+    var pendingOwner = null;
+
+    //upstream's logout() clears sessionData before it shows the login page, so
+    //the name is remembered from the last time there was one to read
+    function currentUser() {
+        if ((typeof sessionData !== "undefined") && (sessionData != null) && (sessionData.username != null))
+            lastUser = sessionData.username;
+
+        return lastUser;
+    }
+
     function stashReturnTo(state) {
         if ((state == null) || (state.t == null))
             return;
@@ -445,7 +461,7 @@ var Router = (function () {
             return;
 
         try {
-            window.sessionStorage.setItem(RETURN_TO_KEY, JSON.stringify({ q: url.substring(query), at: Date.now() }));
+            window.sessionStorage.setItem(RETURN_TO_KEY, JSON.stringify({ q: url.substring(query), at: Date.now(), u: currentUser() }));
         }
         catch (e) {
             //storage unavailable or full; SSO logins just land on the default tab
@@ -485,6 +501,8 @@ var Router = (function () {
 
             if ((Date.now() - parked.at) > RETURN_TO_MAX_AGE)
                 return null;
+
+            pendingOwner = parked.u == null ? null : parked.u;
 
             return parseSearch(parked.q);
         }
@@ -1075,14 +1093,36 @@ var Router = (function () {
             window.showPageLogin = function () {
                 if (started) {
                     pendingState = currentState == null ? parseUrl() : currentState;
+                    pendingOwner = currentUser();
                     started = false;
                     currentState = null;
 
                     //logging back in may go via SSO, which loses the page
                     stashReturnTo(pendingState);
+
+                    //Signed out, rather than timed out: take the view out of
+                    //the address bar too, or a reload of the login page would
+                    //turn it into a link for whoever signs in next.
+                    if ((typeof sessionData === "undefined") || (sessionData == null))
+                        replaceEntry(window.location.pathname);
                 }
 
                 return originalShowPageLogin.apply(this, arguments);
+            };
+        }
+
+        //before upstream's own code, which picks its default loads and nodes
+        //by whether a route is pending
+        var originalShowPageMain = window.showPageMain;
+
+        if (typeof originalShowPageMain === "function") {
+            window.showPageMain = function () {
+                if ((pendingOwner != null) && (pendingOwner !== currentUser()))
+                    pendingState = null;
+
+                pendingOwner = null;
+
+                return originalShowPageMain.apply(this, arguments);
             };
         }
 
@@ -1469,6 +1509,7 @@ var Router = (function () {
 
             if ((state != null) && applyState(state)) {
                 replaceEntry(buildUrl(state));
+                stashReturnTo(state); //parked at page load with no owner yet
                 return;
             }
 

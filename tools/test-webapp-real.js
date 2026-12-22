@@ -149,6 +149,61 @@ function check(name, a, e) { const ok = a === e; if (!ok) fails++; console.log(`
     w.addRecord();
     check("real addRecord refused", w.__ajax.length === before && /Not Saved/.test(w.$("#divAddEditRecordAlert").text()), true);
 
+    // what the login page hands to the next session. Real logout() and login():
+    // the first clears sessionData before showPageLogin(), the second goes to
+    // showPageMain() without a reload
+    const PARKED = "routerReturnTo";
+    const session = (name) => ({ status: "ok", token: "tok-" + name, username: name, displayName: name, info: { version: "15.6.2", dnsServerDomain: "ns2.c.example", clusterInitialized: true, clusterDomain: "c.example", clusterNodes: nodes, permissions: perms, defaultRecordTtl: 3600 } });
+    const signIn = async (name) => {
+        w.__ajax.length = 0;
+        w.login(name, "secret");
+        take(/user\/login/).success(session(name));
+        await tick(20);
+    };
+    const signOut = async () => {
+        w.__ajax.length = 0;
+        w.logout();
+        take(/user\/logout/).success({ status: "ok" });
+        await tick(20);
+    };
+    const openZone = async () => {
+        w.$("#mainPanelTabListZones").children("a").first().tab("show");
+        w.showEditZone("zone.com", 1, "www", "");
+        take(/records\/get/).success({ status: "ok", response: { zone: zone("Primary"), records: records } });
+        await tick(10);
+    };
+    const askedForZone = () => urls().some(u => /records\/get/.test(u));
+    const parkedView = () => { const raw = w.sessionStorage.getItem(PARKED); return raw == null ? null : JSON.parse(raw); };
+
+    w.$(".modal").modal("hide");
+    await openZone();
+    check("before signing out: the zone is in the URL", /zone=zone\.com&fn=www/.test(w.location.search), true);
+    await signOut();
+    check("signing out takes the view out of the URL", w.location.pathname + w.location.search, "/");
+    check("the parked view is the user's own", parkedView().u, "admin");
+    await signIn("bob");
+    check("another user does not land on it", askedForZone(), false);
+    check("but on the default view", /^\?t=dashboard(&|$)/.test(w.location.search), true);
+    check("which is loaded", urls().some(u => /dashboard\/stats\/get/.test(u)), true);
+    check("and nothing of it stays parked", parkedView().u + " " + /zone/.test(parkedView().q), "bob false");
+
+    await openZone();
+    await signOut();
+    await signIn("bob");
+    check("the same user returns to the view after signing out", askedForZone() && /zone=zone\.com&fn=www/.test(w.location.search), true);
+
+    // timed out instead: sessionData is still there when the login page shows
+    take(/records\/get/).success({ status: "ok", response: { zone: zone("Primary"), records: records } });
+    await tick(10);
+    w.showPageLogin();
+    check("a timed out session keeps its URL", /zone=zone\.com/.test(w.location.search), true);
+    await signIn("admin");
+    check("another user signing in after a timeout does not land on it", askedForZone() || /zone=/.test(w.location.search), false);
+    await openZone();
+    w.showPageLogin();
+    await signIn("admin");
+    check("the same user does", askedForZone() && /zone=zone\.com&fn=www/.test(w.location.search), true);
+
     console.log(fails ? `\n${fails} FAILED` : "\nall real-script checks passed");
     process.exit(fails ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

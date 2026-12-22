@@ -356,6 +356,14 @@ Not worth the merge surface. Better reported upstream than carried here.
   `proxyPassword`, which upstream's table masks too). The server's record
   search does not match a FWD record's proxy password either, so a search for
   it does not confirm a guess.
+- The view a user had open is kept across the login page, in memory and (for
+  SSO, which loses the page) in `sessionStorage`, together with their
+  `sessionData.username`. Only that user is returned to it; anyone else gets
+  their default view. Signing out also takes the view out of the address bar.
+  A session that times out leaves the URL alone, so reloading the login page
+  then makes it an ordinary link, which opens for whoever signs in, as far as
+  their permissions allow. Earlier entries in the browser's own history are
+  not touched either.
 - The header search drops a superseded search's answer but does not abort its
   request, so the server still runs that scan to the end (at most its 3 second
   budget). Upstream's `HTTPRequest()` does not hand back the request to abort,

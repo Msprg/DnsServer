@@ -15,7 +15,7 @@ per check and exits 1 if any fail. Needs docker and dig on the host, and a host
 that can reach container IPs on the bridge network (a Linux host or a GitHub
 Actions runner; CI runs it before pushing an image). --keep leaves the
 containers running for inspection. On a failure the tail of both containers'
-logs is printed before they are removed.
+logs is printed before they are removed, also when the run aborts.
 """
 import json, subprocess, sys, time, urllib.parse, urllib.request
 
@@ -264,10 +264,12 @@ def main():
     print("SUMMARY %s: %d/%d passed" % (IMAGE, sum(results), len(results)))
 
 
+completed = False  # an exception partway leaves results all True, and is a failure too
 try:
     main()
+    completed = True
 finally:
-    if not (results and all(results)):
+    if not (completed and results and all(results)):
         for c in (P, S):
             r = subprocess.run(["docker", "logs", "--tail", "40", c], capture_output=True, text=True)
             print("---- docker logs %s (last 40 lines)\n%s%s" % (c, r.stdout, r.stderr))

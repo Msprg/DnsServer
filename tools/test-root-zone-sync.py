@@ -12,8 +12,10 @@ root Primary zone, a "." Forwarder zone delivered through a Catalog zone (the
 production shape), a normal zone as a control, and a secondary that hosts its
 own zone below the zone it transfers (the fork's skip of such names). Prints one PASS/FAIL line
 per check and exits 1 if any fail. Needs docker and dig on the host, and a host
-that can reach container IPs on the bridge network. --keep leaves the
-containers running for inspection.
+that can reach container IPs on the bridge network (a Linux host or a GitHub
+Actions runner; CI runs it before pushing an image). --keep leaves the
+containers running for inspection. On a failure the tail of both containers'
+logs is printed before they are removed.
 """
 import json, subprocess, sys, time, urllib.parse, urllib.request
 
@@ -24,7 +26,10 @@ results = []
 
 
 def sh(*a, check=True):
-    return subprocess.run(a, capture_output=True, text=True, check=check).stdout.strip()
+    r = subprocess.run(a, capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError("%s exited %d: %s" % (" ".join(a), r.returncode, r.stderr.strip()))
+    return r.stdout.strip()
 
 
 def ip(c):
@@ -34,17 +39,18 @@ def ip(c):
 class Node:
     def __init__(self, name):
         self.name, self.ip = name, ip(name)
-        for _ in range(60):
+        end = time.time() + 90
+        while time.time() < end:
             try:
-                self.token = self.raw("/api/user/login", user="admin", **{"pass": "admin"})["token"]
+                self.token = self.raw("/api/user/login", timeout=3, user="admin", **{"pass": "admin"})["token"]
                 return
             except Exception:
                 time.sleep(1)
-        raise RuntimeError("login failed on " + name)
+        raise RuntimeError("login failed on %s (%s)" % (name, self.ip))
 
-    def raw(self, path, **params):
+    def raw(self, path, timeout=30, **params):
         url = "http://%s:5380%s?%s" % (self.ip, path, urllib.parse.urlencode(params))
-        r = json.load(urllib.request.urlopen(url, timeout=30))
+        r = json.load(urllib.request.urlopen(url, timeout=timeout))
         if r.get("status") != "ok":
             raise RuntimeError("%s %s: %s" % (path, params, r.get("errorMessage")))
         return r
@@ -59,7 +65,14 @@ def dig(node, name, qtype, *opts):
 
 
 def answer(node, name, qtype):
-    return sh("dig", "+norec", "+short", "+time=2", "+tries=1", "@" + node.ip, name, qtype, check=False)
+    # dig prints ";; communications error ..." to stdout even with +short. Retry a
+    # timeout a couple of times (a busy CI runner), then return the error text, so
+    # it never reads as the empty answer a "delete synced" check is waiting for.
+    for _ in range(3):
+        out = sh("dig", "+norec", "+short", "+time=2", "+tries=1", "@" + node.ip, name, qtype, check=False)
+        if not any(l.startswith(";;") for l in out.splitlines()):
+            break
+    return out
 
 
 def check(label, ok, detail=""):
@@ -254,6 +267,13 @@ def main():
 try:
     main()
 finally:
+    if not (results and all(results)):
+        for c in (P, S):
+            r = subprocess.run(["docker", "logs", "--tail", "40", c], capture_output=True, text=True)
+            print("---- docker logs %s (last 40 lines)\n%s%s" % (c, r.stdout, r.stderr))
+            # the nodes log to file (loggingType=File), so zone transfer errors are there
+            r = subprocess.run(["docker", "exec", c, "sh", "-c", "tail -n 40 /var/log/technitium/dns/*.log"], capture_output=True, text=True)
+            print("---- %s server log (last 40 lines)\n%s%s" % (c, r.stdout, r.stderr))
     if "--keep" not in sys.argv:
         for c in (P, S):
             sh("docker", "rm", "-f", c, check=False)

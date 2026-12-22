@@ -456,9 +456,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                     if (sequence !== requestSequence)
                         return; //a newer search has already been issued, or the results were closed
 
-                    //the node was changed under the search: these are another node's records
+                    //the node was changed under the search: these are another
+                    //node's records, so ask the node now selected instead
                     if (node !== currentNode()) {
-                        hide();
+                        scheduleSearch();
                         return;
                     }
 

@@ -1847,6 +1847,39 @@ console.log("\nThe record count's \"+\" follows the record list, not the zone li
         "Records (1+)");
 }
 
+console.log("\nA search the server stopped for time says so, rather than claiming a cap or no match");
+{
+    const record = (i) => ({ zone: "example.com", zoneType: "Primary", record: { name: "api" + i + ".example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } });
+    const records = (n) => Array.from({ length: n }, (_, i) => record(i));
+
+    const statusOf = async (response) => {
+        const w = await bootReady();
+        startRouter(w);
+        typeToSearch(w, "api");
+        await tick(400);
+        respond(w, { response: response });
+        return w.$("#divGlobalSearchResults .global-search-status").last().text();
+    };
+
+    const stopped = { truncated: true, zonesTruncated: false, recordsTruncated: true, zonesSearched: 120, totalZones: 900 };
+
+    check("stopped with nothing found is not \"no match\"",
+        await statusOf(Object.assign({ zones: [], results: [] }, stopped)),
+        "Nothing matched “api” in the 120 of 900 zones searched before the search ran out of time.");
+    check("stopped with a few found does not claim the first 50",
+        await statusOf(Object.assign({ zones: [], results: records(3) }, stopped)),
+        "The search ran out of time after 120 of 900 zones. The rest may hold more matches.");
+    check("stopped in the zone list, before any zone's records were read",
+        await statusOf({ truncated: true, zonesTruncated: true, recordsTruncated: true, zonesSearched: 0, totalZones: 0, zones: [], results: [] }),
+        "Nothing matched “api” before the search ran out of time. Not every zone was searched.");
+    check("a full list is still the first 50",
+        await statusOf({ truncated: true, zonesTruncated: false, recordsTruncated: true, zonesSearched: 3, totalZones: 900, zones: [], results: records(50) }),
+        "Showing the first 50 matches. Narrow the search to see the rest.");
+    check("a finished search with nothing found is still \"no match\"",
+        await statusOf({ truncated: false, zonesTruncated: false, recordsTruncated: false, zonesSearched: 900, totalZones: 900, zones: [], results: [] }),
+        "No zones or records matched “api”.");
+}
+
 // ------------------------------------------------------------------- result
 
 }

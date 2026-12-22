@@ -384,12 +384,41 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             divResults().hide().empty();
         }
 
+        //The server stops a search that runs out of time and marks what it has
+        //as truncated, the same flag a full list gets. A truncated list that is
+        //not full is one the scan never finished. Null when it did finish, or
+        //when an older server sent no per list flags (it had no time limit).
+        function stoppedStatus(response, zones, results, query) {
+            if ((response.zonesTruncated == null) && (response.recordsTruncated == null))
+                return null;
+
+            var stopped = (response.zonesTruncated && (zones.length < MAX_RESULTS)) || (response.recordsTruncated && (results.length < MAX_RESULTS));
+
+            if (!stopped)
+                return null;
+
+            var counted = (typeof response.zonesSearched === "number") && (typeof response.totalZones === "number") && (response.zonesSearched < response.totalZones);
+
+            if ((zones.length === 0) && (results.length === 0)) {
+                if (counted)
+                    return "Nothing matched “" + query + "” in the " + response.zonesSearched + " of " + response.totalZones + " zones searched before the search ran out of time.";
+
+                return "Nothing matched “" + query + "” before the search ran out of time. Not every zone was searched.";
+            }
+
+            if (counted)
+                return "The search ran out of time after " + response.zonesSearched + " of " + response.totalZones + " zones. The rest may hold more matches.";
+
+            return "The search ran out of time before every zone was searched. The rest may hold more matches.";
+        }
+
         function render(response, query) {
             var zones = response.zones == null ? [] : response.zones;
             var results = response.results == null ? [] : response.results;
+            var stopped = stoppedStatus(response, zones, results, query);
 
             if ((zones.length === 0) && (results.length === 0)) {
-                showStatus("No zones or records matched “" + query + "”.");
+                showStatus(stopped == null ? "No zones or records matched “" + query + "”." : stopped);
                 shownQuery = query;
                 return;
             }
@@ -431,7 +460,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                 }
             }
 
-            if (response.truncated)
+            if (stopped != null)
+                html += "<div class=\"global-search-status\">" + htmlEncode(stopped) + "</div>";
+            else if (response.truncated)
                 html += "<div class=\"global-search-status\">Showing the first " + MAX_RESULTS + " matches. Narrow the search to see the rest.</div>";
 
             divResults().html(html).show();

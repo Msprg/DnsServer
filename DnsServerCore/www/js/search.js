@@ -58,6 +58,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         return recordName;
     }
 
+    //Fields never printed or matched on. Upstream's record table masks the
+    //forwarder proxy password, so a search result must not print it either,
+    //nor the zone filter find a record by it. Matched by name rather than
+    //listed, so a secret some later record type carries is covered too.
+    var SECRET_FIELD = /password|secret/i;
+
     //flattens a record's rData, however nested, into something searchable and
     //printable
     function flatten(value) {
@@ -72,6 +78,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         for (var key in value) {
             if ((key.length > 3) && (key.substring(key.length - 3) === "Idn"))
                 continue; //the unicode twin of a field already listed
+
+            if (SECRET_FIELD.test(key))
+                continue;
 
             var text = flatten(value[key]);
 
@@ -295,8 +304,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
         var debounceHandle = null;
         var requestSequence = 0; //guards against an older response overwriting a newer one
-        var lastQuery = null;
-        var lastResponse = null;
+        var lastResponse = null; //{ query, node, response } of the newest answer
+        var shownQuery = null; //the query the results on screen answer, if any
 
         function txtSearch() {
             return $("#txtGlobalSearch");
@@ -312,23 +321,35 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         }
 
-        //highlights the part of the text the query matched; the input is already
-        //html encoded by the caller
-        function highlight(encodedText, query) {
-            if ((query == null) || (query === ""))
-                return encodedText;
+        //html encodes the text, highlighting the parts the query matched. The
+        //match is made on the raw text and every piece encoded on its own:
+        //matching inside text already encoded would find "amp" in "&amp;" and
+        //split the entity.
+        function highlight(text, query) {
+            text = (text == null) ? "" : String(text);
 
             //wildcards are a matching feature, not something to highlight literally
-            var needle = query.replace(/[*?]/g, "");
+            var needle = (query == null) ? "" : query.replace(/[*?]/g, "");
 
             if (needle.length < 1)
-                return encodedText;
+                return htmlEncode(text);
 
             try {
-                return encodedText.replace(new RegExp("(" + escapeRegex(htmlEncode(needle)) + ")", "ig"), "<span class=\"global-search-hit\">$1</span>");
+                //with a capturing group, split() keeps the matches at the odd indexes
+                var pieces = text.split(new RegExp("(" + escapeRegex(needle) + ")", "i"));
+                var html = "";
+
+                for (var i = 0; i < pieces.length; i++) {
+                    if ((i % 2) === 1)
+                        html += "<span class=\"global-search-hit\">" + htmlEncode(pieces[i]) + "</span>";
+                    else
+                        html += htmlEncode(pieces[i]);
+                }
+
+                return html;
             }
             catch (e) {
-                return encodedText;
+                return htmlEncode(text);
             }
         }
 
@@ -340,10 +361,26 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         // ------------------------------------------------------- rendering
 
         function showStatus(message) {
+            shownQuery = null;
             divResults().html("<div class=\"global-search-status\">" + htmlEncode(message) + "</div>").show();
         }
 
+        //Forgets the search the user was waiting for: a pending keystroke's
+        //timer, and whatever answer is still on its way. Every way of closing
+        //the results goes through hide(), so an answer arriving afterwards
+        //cannot open them again on its own.
+        function cancelPending() {
+            if (debounceHandle != null) {
+                clearTimeout(debounceHandle);
+                debounceHandle = null;
+            }
+
+            requestSequence++;
+        }
+
         function hide() {
+            cancelPending();
+            shownQuery = null;
             divResults().hide().empty();
         }
 
@@ -353,6 +390,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
             if ((zones.length === 0) && (results.length === 0)) {
                 showStatus("No zones or records matched “" + query + "”.");
+                shownQuery = query;
                 return;
             }
 
@@ -366,7 +404,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                     var zoneLabel = zones[i].nameIdn == null ? zoneName : zones[i].nameIdn + " (" + zoneName + ")";
 
                     html += "<a class=\"global-search-item\" href=\"#\" data-kind=\"zone\" data-zone=\"" + htmlEncode(zones[i].name) + "\">" +
-                        "<span class=\"global-search-name\">" + highlight(htmlEncode(zoneLabel), query) + "</span>" +
+                        "<span class=\"global-search-name\">" + highlight(zoneLabel, query) + "</span>" +
                         "<div class=\"global-search-meta\">" + htmlEncode(zones[i].type) + (zones[i].disabled ? " &middot; disabled" : "") + "</div>" +
                         "</a>";
                 }
@@ -385,8 +423,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                         " data-name=\"" + htmlEncode(record.name) + "\"" +
                         " data-type=\"" + htmlEncode(record.type) + "\">" +
                         "<span class=\"global-search-type\">" + htmlEncode(record.type) + "</span>" +
-                        "<span class=\"global-search-name\">" + highlight(htmlEncode(recordName), query) + "</span>" +
-                        "<div class=\"global-search-meta\">" + highlight(htmlEncode(flatten(record.rData)), query) +
+                        "<span class=\"global-search-name\">" + highlight(recordName, query) + "</span>" +
+                        "<div class=\"global-search-meta\">" + highlight(flatten(record.rData), query) +
                         " &middot; in " + htmlEncode(result.zone === "" ? "." : result.zone) +
                         (record.disabled ? " &middot; disabled" : "") + "</div>" +
                         "</a>";
@@ -397,23 +435,34 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                 html += "<div class=\"global-search-status\">Showing the first " + MAX_RESULTS + " matches. Narrow the search to see the rest.</div>";
 
             divResults().html(html).show();
+            shownQuery = query;
         }
 
         // ------------------------------------------------------- searching
 
         function search(query) {
-            var sequence = ++requestSequence;
+            if (debounceHandle != null) {
+                clearTimeout(debounceHandle);
+                debounceHandle = null;
+            }
 
-            lastQuery = query;
+            var sequence = ++requestSequence;
+            var node = currentNode();
 
             HTTPRequest({
-                url: "api/zones/records/search?q=" + encodeURIComponent(query) + "&scope=all&maxResults=" + MAX_RESULTS + "&node=" + encodeURIComponent(currentNode()),
+                url: "api/zones/records/search?q=" + encodeURIComponent(query) + "&scope=all&maxResults=" + MAX_RESULTS + "&node=" + encodeURIComponent(node),
                 token: sessionData.token,
                 success: function (responseJSON) {
                     if (sequence !== requestSequence)
-                        return; //a newer search has already been issued
+                        return; //a newer search has already been issued, or the results were closed
 
-                    lastResponse = responseJSON.response;
+                    //the node was changed under the search: these are another node's records
+                    if (node !== currentNode()) {
+                        hide();
+                        return;
+                    }
+
+                    lastResponse = { query: query, node: node, response: responseJSON.response };
                     render(responseJSON.response, query);
                 },
                 error: function () {
@@ -461,13 +510,20 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         }
 
         function clear() {
-            requestSequence++;
-            lastQuery = null;
             lastResponse = null;
 
             txtSearch().val("");
             $("#lnkGlobalSearchClear").hide();
-            hide();
+            hide(); //cancels the pending search and any answer still on its way
+        }
+
+        //what focusing the box can show without asking the server again: the
+        //last answer, if it is for the text in the box and the node selected
+        function cachedResponse(query) {
+            if ((lastResponse == null) || (lastResponse.query !== query) || (lastResponse.node !== currentNode()))
+                return null;
+
+            return lastResponse.response;
         }
 
         // --------------------------------------------------------- picking
@@ -532,17 +588,49 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
         // ------------------------------------------------------------ init
 
+        //A sign out ends the search with the session. Upstream signs the next
+        //user in without reloading the page, so anything left here - the text,
+        //the results, an answer still on its way - would be shown to them.
+        function installSessionReset() {
+            var original = window.showPageLogin;
+
+            if (typeof original !== "function")
+                return;
+
+            window.showPageLogin = function () {
+                try {
+                    clear();
+                }
+                catch (e) {
+                    //never stand between the user and the login page
+                }
+
+                return original.apply(this, arguments);
+            };
+        }
+
         function init() {
             var input = txtSearch();
 
             if (input.length === 0)
                 return;
 
+            installSessionReset();
+
             input.on("input", scheduleSearch);
 
             input.on("focus", function () {
-                if ((lastResponse != null) && (input.val().trim() === lastQuery) && (lastQuery != null) && (lastQuery.length >= MIN_QUERY_LENGTH))
-                    render(lastResponse, lastQuery);
+                var query = input.val().trim();
+
+                if (query.length < MIN_QUERY_LENGTH)
+                    return;
+
+                var cached = cachedResponse(query);
+
+                if (cached != null)
+                    render(cached, query);
+                else
+                    scheduleSearch(); //closed before its answer came, or asked of another node
             });
 
             input.on("keydown", function (e) {
@@ -568,6 +656,20 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
                     case 13: //enter
                         {
+                            var query = input.val().trim();
+
+                            //The results on screen are for older text, or more is
+                            //still being typed: opening the first of them would
+                            //open something the user never searched for. Search
+                            //for what is in the box now instead.
+                            if ((debounceHandle != null) || (shownQuery !== query)) {
+                                if (query.length >= MIN_QUERY_LENGTH)
+                                    search(query);
+
+                                e.preventDefault();
+                                break;
+                            }
+
                             var selected = divResults().find(".global-search-item.active");
 
                             if (selected.length === 0)

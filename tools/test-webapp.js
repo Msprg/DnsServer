@@ -85,7 +85,7 @@ function boot(startUrl, seed) {
 
     // minimal stand-ins for the parts of the console the router talks to
     window.eval(`
-        var sessionData = { token: "t", info: { permissions: {} } };
+        var sessionData = { token: "t", username: "admin", info: { permissions: {} } };
         ["Dashboard","Zones","Cache","Allowed","Blocked","Apps","DnsClient",
          "Settings","DhcpServer","Administration","Logs"].forEach(function (s) {
             sessionData.info.permissions[s] = { canView: true };
@@ -671,7 +671,7 @@ console.log("\nThe zone row ranks by how often a zone is opened");
     check("the most opened zone leads, not the most recent one",
         w.UX.zoneUsage().join(","), "busy.example,quiet.example");
     check("paging inside a zone is not counted as reopening it",
-        JSON.parse(w.localStorage.getItem("zoneUsage"))["busy.example"].n, 3);
+        JSON.parse(w.localStorage.getItem("zoneUsage:admin"))["busy.example"].n, 3);
 
     check("a chip per zone", w.$("#divFrequentZones .zone-chip").length, 2);
     check("leader first", w.$("#divFrequentZones .zone-chip-open").first().attr("data-zone"), "busy.example");
@@ -1159,6 +1159,267 @@ console.log("\nBack and forward");
 
     w.history.back();
     // jsdom applies history changes asynchronously
+}
+
+// ------------------------------------------- search and zone row, per session
+
+console.log("\nSigning out ends the search, and the next user starts clean");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    typeToSearch(w, "alpha");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "a.example", zoneType: "Primary", record: { name: "alpha.a.example", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    check("user A sees their results", w.$(".global-search-item").length, 1);
+
+    // a second search still on its way when A signs out
+    w.$("#txtGlobalSearch").val("alphabet").trigger("input");
+    await tick(400);
+    const inFlight = w.__pending.shift();
+    check("a search is in flight", inFlight != null, true);
+
+    w.showPageLogin();
+    check("the box is emptied", w.$("#txtGlobalSearch").val(), "");
+    check("the results are closed", w.$("#divGlobalSearchResults").is(":visible"), false);
+
+    inFlight.success(searchResponse([
+        { zone: "a.example", zoneType: "Primary", record: { name: "alphabet.a.example", type: "A", rData: { ipAddress: "10.0.0.2" } } }
+    ]));
+    check("an answer arriving after sign out is dropped", w.$(".global-search-item").length, 0);
+
+    // B signs in without a reload, as a password login does
+    w.sessionData = { token: "t2", username: "bob", info: w.sessionData.info };
+    w.$("#txtGlobalSearch").val("alpha").trigger("focus");
+    check("A's cached answer is not shown to B", w.$(".global-search-item").length, 0);
+    await tick(400);
+    check("B's box asks the server afresh", w.__pending.length, 1);
+}
+
+console.log("\nSigning out while a keystroke waits sends nothing");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    w.$("#txtGlobalSearch").val("secretzone").trigger("input");
+    w.showPageLogin();
+    await tick(400);
+    check("the pending search is cancelled", w.__pending.length, 0);
+}
+
+console.log("\nThe zone row belongs to the signed in user");
+{
+    // the bare key is how the row was kept when it was per browser
+    const w = await bootReady("/", (win) => {
+        win.eval("function showPageMain() {}");
+        win.localStorage.setItem("zoneUsage", JSON.stringify({ "legacy.example": { n: 2, t: 1 } }));
+    });
+    startRouter(w);
+
+    check("the first user to sign in inherits the browser's row",
+        w.UX.zoneUsage().join(","), "legacy.example");
+    check("which is moved, not copied", w.localStorage.getItem("zoneUsage"), null);
+
+    const visit = (zone) => {
+        w.showEditZone(zone, 1, "", "");
+        deliver(w);
+        w.refreshZones(false, 1);
+        deliver(w);
+    };
+
+    visit("admin.example");
+    check("admin's row", w.UX.zoneUsage().sort().join(","), "admin.example,legacy.example");
+
+    // sign out from inside a zone, so the zone is still "in view"
+    w.showEditZone("admin.example", 1, "", "");
+    deliver(w);
+    w.showPageLogin();
+    check("the row is emptied on sign out", w.$(".zone-chip").length, 0);
+
+    w.sessionData = null;
+    check("nobody signed in, no row", w.UX.zoneUsage().length, 0);
+
+    w.sessionData = { token: "t2", username: "bob", info: { permissions: {} } };
+    ["Dashboard", "Zones"].forEach((s) => w.sessionData.info.permissions[s] = { canView: true });
+    w.showPageMain();
+    check("bob does not see admin's zones", w.$(".zone-chip").length, 0);
+    check("nor inherit the browser's row a second time", w.UX.zoneUsage().length, 0);
+
+    visit("admin.example");
+    visit("bob.example");
+    check("bob's visits are his own", w.UX.zoneUsage().sort().join(","), "admin.example,bob.example");
+    check("counted from his first visit",
+        JSON.parse(w.localStorage.getItem("zoneUsage:bob"))["admin.example"].n, 1);
+
+    w.showPageLogin();
+    w.sessionData = { token: "t3", username: "admin", info: w.sessionData.info };
+    w.showPageMain();
+    check("admin gets their own row back on signing in",
+        w.$("#divFrequentZones .zone-chip-open").map(function () { return w.$(this).attr("data-zone"); }).get().sort().join(","),
+        "admin.example,legacy.example");
+}
+
+console.log("\nPasswords in record data are never shown");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    typeToSearch(w, "fwd");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "fwd.example", zoneType: "Forwarder", record: { name: "fwd.example", type: "FWD", rData: {
+            protocol: "Udp", forwarder: "192.0.2.53", proxyType: "Socks5", proxyAddress: "proxy.example",
+            proxyPort: 1080, proxyUsername: "proxyuser", proxyPassword: "hunter2" } } }
+    ]));
+    const meta = w.$(".global-search-meta").text();
+    check("the forwarder is shown", meta.indexOf("192.0.2.53") > -1, true);
+    check("the proxy password is not", meta.indexOf("hunter2"), -1);
+
+    // the zone filter must not find a record by it either: that would be an
+    // oracle for a value upstream's own table masks
+    w.__zoneRecords = [
+        { name: "zone.com", type: "FWD", ttl: 3600, rData: { forwarder: "192.0.2.53", proxyUsername: "proxyuser", proxyPassword: "hunter2" }, comments: "" }
+    ];
+    w.showEditZone("zone.com", 1, "", "");
+    deliver(w);
+    w.$("#txtEditZoneFilterName").val("hunter2").trigger("input");
+    await tick(300);
+    check("the zone filter does not match on it", shownRecords(w).length, 0);
+}
+
+console.log("\nA cleared or dismissed search stays closed");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    w.$("#txtGlobalSearch").val("api").trigger("input");
+    w.$("#lnkGlobalSearchClear")[0].click();
+    await tick(400);
+    check("clearing during the debounce sends nothing", w.__pending.length, 0);
+    w.__pending.length = 0;
+
+    w.$("#txtGlobalSearch").val("api").trigger("input");
+    await tick(400);
+    const escaped = w.__pending.pop();
+    w.__pending.length = 0;
+    pressIn(w, "#txtGlobalSearch", { which: 27 });
+    escaped.success(searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "api.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    check("an answer after Escape does not reopen the results",
+        w.$("#divGlobalSearchResults").is(":visible"), false);
+
+    w.$("#txtGlobalSearch").val("apis").trigger("input");
+    await tick(400);
+    const clickedAway = w.__pending.pop();
+    w.__pending.length = 0;
+    w.$("body").trigger(w.jQuery.Event("mousedown", { target: w.document.body }));
+    clickedAway.success(searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "apis.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    check("nor does one after clicking elsewhere",
+        w.$("#divGlobalSearchResults").is(":visible"), false);
+
+    w.$("#txtGlobalSearch").val("apis").trigger("input");
+    pressIn(w, "#txtGlobalSearch", { which: 27 });
+    await tick(400);
+    check("Escape during the debounce sends nothing", w.__pending.length, 0);
+}
+
+console.log("\nEnter never opens a result for older text");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    typeToSearch(w, "api");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "api.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    const before = url(w);
+
+    // another keystroke, and Enter before its debounce has run
+    w.$("#txtGlobalSearch").val("apx").trigger("input");
+    pressIn(w, "#txtGlobalSearch", { which: 13 });
+    check("the old first result is not opened", url(w), before);
+    check("the box keeps its text", w.$("#txtGlobalSearch").val(), "apx");
+    check("the current text is searched for at once",
+        w.__pending.length === 1 && /[?&]q=apx&/.test(w.__pending[0].url), true);
+
+    await tick(400);
+    check("and not a second time when the debounce would have fired", w.__pending.length, 1);
+
+    respond(w, searchResponse([
+        { zone: "apx.example", zoneType: "Primary", record: { name: "www.apx.example", type: "A", rData: { ipAddress: "10.0.0.2" } } }
+    ]));
+    pressIn(w, "#txtGlobalSearch", { which: 13 });
+    deliver(w);
+    check("Enter on the fresh results opens them", url(w), "/?t=zones&zone=apx.example&fn=%3Dwww&ft=A");
+}
+
+console.log("\nResults are tied to the node they were asked of");
+{
+    const w = await bootCluster();
+    const node = w.$("#optZonesClusterNode").val();
+    const other = w.$("#optZonesClusterNode option").filter(function () { return this.value !== node && this.value !== "cluster"; }).first().val();
+    check("two nodes to choose from", (node != null) && (other != null) && (node !== other), true);
+
+    typeToSearch(w, "api");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "api.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    pressIn(w, "#txtGlobalSearch", { which: 27 });
+
+    w.$("#optZonesClusterNode").val(other);
+    w.$("#txtGlobalSearch").trigger("focus");
+    check("focusing the box does not show the old node's results", w.$(".global-search-item").length, 0);
+    await tick(400);
+    const fresh = w.__pending.filter((r) => /records\/search/.test(r.url || ""));
+    check("it asks the node now selected",
+        fresh.length === 1 && fresh[0].url.endsWith("&node=" + encodeURIComponent(other)), true);
+    w.__pending.length = 0;
+
+    // and an answer asked of one node, landing after the switch, is dropped
+    w.$("#txtGlobalSearch").val("apis").trigger("input");
+    await tick(400);
+    const late = w.__pending.filter((r) => /records\/search/.test(r.url || ""))[0];
+    w.__pending.length = 0;
+    w.$("#optZonesClusterNode").val(node);
+    late.success(searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "apis.example.com", type: "A", rData: { ipAddress: "10.0.0.1" } } }
+    ]));
+    check("another node's late answer is not drawn", w.$(".global-search-item").length, 0);
+}
+
+console.log("\nHighlighting works on the text, not on its html");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    typeToSearch(w, "amp");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "<script>amp</script>.example.com", type: "TXT", rData: { text: "a&b amp" } } }
+    ]));
+    check("an ampersand is not split by a match on \"amp\"",
+        w.$(".global-search-meta").text().indexOf("a&b amp") === 0, true);
+    check("the match is still highlighted",
+        w.$(".global-search-meta .global-search-hit").first().text(), "amp");
+    check("record data stays text", w.$("#divGlobalSearchResults script").length, 0);
+    check("shown as written", w.$(".global-search-item .global-search-name").text(), "<script>amp</script>.example.com");
+
+    // a query that is all wildcards highlights nothing and must still encode
+    w.$("#txtGlobalSearch").val("*?").trigger("input");
+    await tick(400);
+    respond(w, searchResponse([
+        { zone: "example.com", zoneType: "Primary", record: { name: "<img src=x onerror=alert(1)>.example.com", type: "A", rData: { ipAddress: "<b>10.0.0.1</b>" } } }
+    ]));
+    check("with nothing to highlight it is still encoded",
+        w.$("#divGlobalSearchResults img").length + w.$("#divGlobalSearchResults b").length, 0);
+    check("and still readable", w.$(".global-search-meta").text().indexOf("<b>10.0.0.1</b>") === 0, true);
 }
 
 // ------------------------------------------------------------------- result

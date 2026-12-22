@@ -349,7 +349,9 @@ Not worth the merge surface. Better reported upstream than carried here.
   focusing the box after a node change asks the server again. Search results
   never show, and the zone filter never matches on, a record field whose name
   contains `password` or `secret` (today that is the FWD record's
-  `proxyPassword`, which upstream's table masks too).
+  `proxyPassword`, which upstream's table masks too). The server's record
+  search does not match a FWD record's proxy password either, so a search for
+  it does not confirm a guess.
 - The header search drops a superseded search's answer but does not abort its
   request, so the server still runs that scan to the end (at most its 3 second
   budget). Upstream's `HTTPRequest()` does not hand back the request to abort,

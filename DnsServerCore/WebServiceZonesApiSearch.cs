@@ -351,7 +351,7 @@ namespace DnsServerCore
 
                 if (matchValue)
                 {
-                    string rData = record.RDATA?.ToString();
+                    string rData = GetSearchableRData(record.RDATA);
 
                     if ((rData is not null) && queryRegex.IsMatch(rData))
                         return true;
@@ -363,6 +363,45 @@ namespace DnsServerCore
                 }
 
                 return false;
+            }
+
+            //The record data as its ToString() writes it, minus secrets. A FWD
+            //record's text ends with its proxy password, which a value search
+            //would otherwise match (confirming a guess) though no result shows it.
+            private static string GetSearchableRData(DnsResourceRecordData rData)
+            {
+                if (rData is not DnsForwarderRecordData fwd)
+                    return rData?.ToString();
+
+                //same tokens, in the same order, as DnsForwarderRecordData.ToZoneFileEntry()
+                string str = fwd.Protocol.ToString() + " " + QuoteCharacterString(fwd.Forwarder) + " " + fwd.DnssecValidation + " " + fwd.ProxyType.ToString();
+
+                switch (fwd.ProxyType)
+                {
+                    case DnsForwarderRecordProxyType.Http:
+                    case DnsForwarderRecordProxyType.Socks5:
+                        str += " " + QuoteCharacterString(fwd.ProxyAddress) + " " + fwd.ProxyPort;
+
+                        if (string.IsNullOrEmpty(fwd.ProxyUsername))
+                            str += " -";
+                        else
+                            str += " " + QuoteCharacterString(fwd.ProxyUsername);
+
+                        break;
+                }
+
+                str += " " + fwd.Priority;
+
+                return str;
+            }
+
+            //DnsDatagram.EncodeCharacterString(), which is internal to the library
+            private static string QuoteCharacterString(string value)
+            {
+                if (value is null)
+                    return "\"\"";
+
+                return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
             }
 
             #endregion

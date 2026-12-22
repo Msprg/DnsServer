@@ -342,7 +342,8 @@ Not worth the merge surface. Better reported upstream than carried here.
   telling whose visits it held, a copy for everyone would keep the leak, and
   dropping it would empty the row for the usual case of one person on their
   own browser. The older `recentZones` list migrates the same way. A user
-  renamed while signed in on this browser takes the row along to the new name;
+  renamed while signed in on this browser takes the row along to the new name
+  (checked as upstream's User Details or My Profile modal closes);
   one renamed while not signed in here leaves it under the old name, for
   whoever holds that name next, since the session carries no stable user id.
 - Signing out (anything that reaches `showPageLogin()`) empties the header

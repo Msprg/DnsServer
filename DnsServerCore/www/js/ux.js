@@ -497,6 +497,18 @@ var UX = (function () {
 
         renderZoneChips();
 
+        //Both of upstream's renames of the signed in user land in a modal
+        //(User Details' save, My Profile's re-read), so look for a new name as
+        //it closes, before a sign out or reload can leave the row behind.
+        $(document).on("hide.bs.modal", function () {
+            try {
+                zoneUsageKey();
+            }
+            catch (e) {
+                //the row is optional
+            }
+        });
+
         //The row is drawn at page load, before anyone signs in, so it fills
         //in once someone has. On sign out it is emptied: the next user gets
         //their own row, and the zone left open is not a visit of theirs.

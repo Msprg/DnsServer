@@ -1681,6 +1681,32 @@ console.log("\nThe zone row follows a user who is renamed while signed in");
     check("and admin2's row is untouched", w.localStorage.getItem("zoneUsage:admin2") != null, true);
 }
 
+console.log("\nA rename followed by signing out keeps the row for the new name");
+{
+    const w = await bootReady();
+    startRouter(w);
+
+    w.showEditZone("alice.example", 1, "", "");
+    deliver(w);
+    w.refreshZones(false, 1);
+    deliver(w);
+    check("admin's row is stored", w.localStorage.getItem("zoneUsage:admin") != null, true);
+
+    // upstream's saveUserDetails(): the name changes, then the modal closes
+    w.$("#modalUserDetails").modal("show");
+    w.sessionData.username = "admin2";
+    w.$("#modalUserDetails").modal("hide");
+    check("the row moves as the modal closes", w.localStorage.getItem("zoneUsage:admin2") != null, true);
+    check("leaving nothing under the old name", w.localStorage.getItem("zoneUsage:admin"), null);
+
+    // upstream's logout() drops sessionData before showPageLogin()
+    const info = w.sessionData.info;
+    w.sessionData = null;
+    w.showPageLogin();
+    w.sessionData = { token: "t2", username: "admin2", info: info };
+    check("signing in under the new name finds the row", w.UX.zoneUsage().join(","), "alice.example");
+}
+
 console.log("\nPasswords in record data are never shown");
 {
     const w = await bootReady();

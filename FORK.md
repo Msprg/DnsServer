@@ -13,7 +13,7 @@ as mechanical to re-apply as possible.
 | Global search across every zone's records, by name, record data or comment | `DnsServerCore/www/js/search.js` + `DnsServerCore/WebServiceZonesApiSearch.cs` |
 | Zone record search: fuzzy instead of exact, matching values and comments too, filtering the table as you type | `DnsServerCore/www/js/search.js` |
 | Type anywhere to search &mdash; the zone's own filter while a zone is open, the header box otherwise | `DnsServerCore/www/js/search.js` |
-| Copy to clipboard, a row of the most used zones on both the zone list and the zone editor, unsaved settings guard, working page size selects | `DnsServerCore/www/js/ux.js` |
+| Copy to clipboard, a row of the signed in user's most used zones on both the zone list and the zone editor, unsaved settings guard, working page size selects | `DnsServerCore/www/js/ux.js` |
 | Cluster: the zone editor's node selector switches node in place, keeping the zone, search, page and scroll position; a read-only copy says so and offers the primary node in one click; node selectors no longer move when another browser tab or a rebuild touches them | `DnsServerCore/www/js/ux.js` |
 | Cluster: the node is part of the URL, so reload, bookmarks, shared links and back/forward reopen a view on the node it was on | `DnsServerCore/www/js/router.js` |
 | Dashboard drill-downs open Query Logs on the dashboard's node and time range, and Back returns to the dashboard; the Dashboard tab refreshes when clicked | `DnsServerCore/www/js/ux.js`, `DnsServerCore/www/js/router.js` |
@@ -109,7 +109,7 @@ Conflicts should be rare and confined to the table above. After merging:
    `refreshCachedZonesList`, `refreshAllowedZonesList`, `refreshBlockedZonesList`,
    `resolveQuery`, `viewLog`, `queryLogs`, `showEditDhcpScope`,
    `refreshDhcpScopes`, `refreshDnsSettings`, `loadDnsSettings`, `showPageLogin`,
-   `updateAllClusterNodeDropDowns`, `showQueryLogs`, `showAbout`,
+   `showPageMain`, `updateAllClusterNodeDropDowns`, `showQueryLogs`, `showAbout`,
    `showAddRecordModal`, `showEditRecordModal`, `addRecord`, `updateRecord`.
    The fork also calls `refreshDashboard` and relies on the inline `onchange`
    of `optLogsClusterNode`. The unsaved settings guard wraps
@@ -310,6 +310,22 @@ Not worth the merge surface. Better reported upstream than carried here.
 - A cold deep link to a Cache, Allowed or Blocked domain still races the
   default root load `showPageMain()` issues for those tabs. Guarding it means
   more hunks in `main.js`, as was done for Zones.
+- The most used zones row is kept per user, in `localStorage` under
+  `zoneUsage:<username>` (from `sessionData.username`), and is drawn once
+  `showPageMain()` has run; signing out empties it. Before that it was one
+  row per browser under the bare `zoneUsage` key. That key is handed whole to
+  the first user who signs in after the upgrade, and then removed: there is no
+  telling whose visits it held, a copy for everyone would keep the leak, and
+  dropping it would empty the row for the usual case of one person on their
+  own browser. The older `recentZones` list migrates the same way.
+- Signing out (anything that reaches `showPageLogin()`) empties the header
+  search box, closes its results, forgets the cached answer and drops any
+  search still pending or in flight, since upstream signs the next user in
+  without a reload. A cached answer is also tied to its query and node, so
+  focusing the box after a node change asks the server again. Search results
+  never show, and the zone filter never matches on, a record field whose name
+  contains `password` or `secret` (today that is the FWD record's
+  `proxyPassword`, which upstream's table masks too).
 - The `Docker Publish` workflow is the build of record: there is no .NET SDK and
   no sibling `TechnitiumLibrary` checkout in this working copy, so nothing here
   compiles locally. Push, and let CI tell you.

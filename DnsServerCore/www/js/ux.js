@@ -21,7 +21,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // Small quality of life additions that do not belong to any one screen:
 //
 //   - copy to clipboard buttons
-//   - a row of the zones this browser opens most often
+//   - a row of the zones the signed in user opens most often
 //   - remembering how many rows per page the user likes
 //   - a warning before walking away from unsaved DNS settings
 //   - cluster node selectors that stay where the user put them, and a zone
@@ -36,7 +36,7 @@ var UX = (function () {
     "use strict";
 
     var RECENT_ZONES_KEY = "recentZones"; //superseded by ZONE_USAGE_KEY; read once, to migrate
-    var ZONE_USAGE_KEY = "zoneUsage";
+    var ZONE_USAGE_KEY = "zoneUsage"; //per user: stored as "zoneUsage:<username>"; the bare key is read once, to migrate
     var ZONE_USAGE_MAX = 50; //entries kept in storage
     var ZONE_CHIPS_MAX = 6; //chips offered; how many are actually shown is down to the width of the row
 
@@ -251,12 +251,21 @@ var UX = (function () {
 
     // ----------------------------------------------------- most used zones
 
-    //{ "example.com": { n: <times opened>, t: <last opened, ms> } }
-    function readZoneUsage() {
+    //The row belongs to whoever is signed in, not to the browser: users share
+    //a console tab, and upstream signs the next one in without reloading the
+    //page. Null while nobody is, which leaves the row empty and storage alone.
+    function zoneUsageKey() {
+        if ((typeof sessionData === "undefined") || (sessionData == null) || (typeof sessionData.username !== "string") || (sessionData.username === ""))
+            return null;
+
+        return ZONE_USAGE_KEY + ":" + sessionData.username;
+    }
+
+    function parseZoneUsage(key) {
         var usage = null;
 
         try {
-            usage = JSON.parse(localStorage.getItem(ZONE_USAGE_KEY));
+            usage = JSON.parse(localStorage.getItem(key));
         }
         catch (e) {
             usage = null;
@@ -265,7 +274,44 @@ var UX = (function () {
         if ((usage != null) && (typeof usage === "object") && !Array.isArray(usage))
             return usage;
 
-        return migrateRecentZones();
+        return null;
+    }
+
+    //{ "example.com": { n: <times opened>, t: <last opened, ms> } }
+    function readZoneUsage() {
+        var key = zoneUsageKey();
+
+        if (key == null)
+            return {};
+
+        var usage = parseZoneUsage(key);
+
+        if (usage != null)
+            return usage;
+
+        return migrateBrowserZoneUsage();
+    }
+
+    //Before the row was per user it was kept under the bare key, for the whole
+    //browser. There is no telling whose visits those were, so the first user
+    //to sign in here inherits them and the bare key goes: handing a copy to
+    //every user would keep the leak going, and dropping it would empty the row
+    //for the usual case of one person on their own browser.
+    function migrateBrowserZoneUsage() {
+        var usage = parseZoneUsage(ZONE_USAGE_KEY);
+
+        if (usage == null)
+            return migrateRecentZones();
+
+        try {
+            localStorage.removeItem(ZONE_USAGE_KEY);
+        }
+        catch (e) {
+            //nothing to remove
+        }
+
+        writeZoneUsage(usage);
+        return usage;
     }
 
     //this row replaced a dropdown that kept a plain most-recent-first list;
@@ -296,8 +342,13 @@ var UX = (function () {
     }
 
     function writeZoneUsage(usage) {
+        var key = zoneUsageKey();
+
+        if (key == null)
+            return; //nobody signed in to keep it for
+
         try {
-            localStorage.setItem(ZONE_USAGE_KEY, JSON.stringify(usage));
+            localStorage.setItem(key, JSON.stringify(usage));
         }
         catch (e) {
             //storage full or disabled; the feature is optional
@@ -416,6 +467,42 @@ var UX = (function () {
         });
 
         renderZoneChips();
+
+        //The row is drawn at page load, before anyone signs in, so it fills
+        //in once someone has. On sign out it is emptied: the next user gets
+        //their own row, and the zone left open is not a visit of theirs.
+        var originalShowPageLogin = window.showPageLogin;
+
+        if (typeof originalShowPageLogin === "function") {
+            window.showPageLogin = function () {
+                try {
+                    zoneInView = null;
+                    $(".frequent-zones").empty();
+                }
+                catch (e) {
+                    //never stand between the user and the login page
+                }
+
+                return originalShowPageLogin.apply(this, arguments);
+            };
+        }
+
+        var originalShowPageMain = window.showPageMain;
+
+        if (typeof originalShowPageMain === "function") {
+            window.showPageMain = function () {
+                var result = originalShowPageMain.apply(this, arguments);
+
+                try {
+                    renderZoneChips();
+                }
+                catch (e) {
+                    //the row is optional
+                }
+
+                return result;
+            };
+        }
     }
 
     function openZone(zone) {
@@ -1632,6 +1719,11 @@ var UX = (function () {
 
         forgetAllZones: function () {
             try {
+                var key = zoneUsageKey();
+
+                if (key != null)
+                    localStorage.removeItem(key);
+
                 localStorage.removeItem(ZONE_USAGE_KEY);
                 localStorage.removeItem(RECENT_ZONES_KEY);
             }
